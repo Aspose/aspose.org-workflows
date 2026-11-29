@@ -1,0 +1,85 @@
+name: retire-stale-copies
+# One-off, owner-approved 2026-11-29: replace or delete old published copies that still show a package name which
+# does not exist. "scan" only reads. "apply" changes exactly the list whose digest the owner approved; the originals
+# are uploaded as an artifact before the first change. See scripts/retire_stale/retire_stale.py.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: scan reads only; apply changes the approved list
+        type: choice
+        options: [scan, apply]
+        default: scan
+      environment:
+        description: which storage
+        type: choice
+        options: [staging, production]
+        default: staging
+      expect:
+        description: apply only - the digest printed by the reviewed scan
+        type: string
+        default: ""
+
+concurrency:
+  group: retire-stale-copies
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  retire:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      AWS_ACCESS_KEY_ID: ${{ inputs.environment == 'production' && secrets.CEPH_ACCESS_KEY_ID || secrets.CEPH_QA_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ inputs.environment == 'production' && secrets.CEPH_SECRET_ACCESS_KEY || secrets.CEPH_QA_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Scan (read only) and back up
+        run: python scripts/retire_stale/retire_stale.py scan --environment "${{ inputs.environment }}" --out retire-out
+
+      - name: Keep the plan and the originals
+        uses: actions/upload-artifact@v4
+        with:
+          name: retire-stale-${{ inputs.environment }}-${{ inputs.mode }}-${{ github.run_id }}
+          path: retire-out/
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Apply the approved list
+        id: apply
+        if: inputs.mode == 'apply'
+        env:
+          EXPECT: ${{ inputs.expect }}
+        run: python scripts/retire_stale/retire_stale.py apply --environment "${{ inputs.environment }}" --out retire-out --expect "$EXPECT"
+
+      - name: Keep the result
+        if: always() && inputs.mode == 'apply' && steps.apply.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: retire-stale-result-${{ github.run_id }}
+          path: retire-out/*.json
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Purge CDN cache
+        if: always() && inputs.mode == 'apply' && steps.apply.outcome != 'skipped'
+        continue-on-error: true
+        env:
+          BUNNY_NET: ${{ secrets.BUNNY_NET }}
+          SUFFIX: ${{ inputs.environment == 'staging' && '-qa' || '' }}
+        run: |
+          for site in docs kb products blog; do
+            curl -sS -f -G -H "X-Api-Key: $BUNNY_NET" --data-urlencode "url=https://${site}${SUFFIX}.aspose.org/*" "https://api.dynabic.com/bn/purge?async=true" || echo "::warning title=CDN purge failed::${site}"
+          done
