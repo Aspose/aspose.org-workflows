@@ -1,3 +1,30 @@
+# gsc-query-collector.yml
+#
+# 2026-12-04: the push-retry loop used to end its failure path on
+# `git pull --rebase --autostash` -- which can itself exit 0 even when the
+# push it was "retrying" never succeeded, so an exhausted retry could
+# silently report the job (and this matrix cell) as successful while never
+# having pushed. On top of that, this is a 7-way matrix pushing to the same
+# branch every run, so the 7 sibling jobs raced each other on every single
+# run, not just against other bots on Aspose/aspose.org.
+#
+# Fixed by switching the push mechanism entirely: each subdomain's
+# keywords/<subdomain>.json is confirmed (via Aspose/aspose.org's real
+# commit history, and by reading query-collector.py's write path) to be
+# exclusively written by this one workflow's corresponding matrix job --
+# nothing else ever touches that specific filename, and the script itself
+# does a fresh overwrite with no merge/read of prior content. That makes
+# this exactly the case GitHub's Contents API
+# (PUT /repos/{owner}/{repo}/contents/{path}) is for: an atomic, server-side,
+# file-scoped compare-and-swap (the `sha` precondition), not git's ref-level
+# check. An unrelated commit anywhere else in Aspose/aspose.org -- the
+# actual cause of every race seen here -- cannot trigger a conflict under
+# this mechanism at all, and neither can a sibling matrix job, since every
+# subdomain writes a different path. No git CLI, no shallow clone, no
+# rebase/autostash fragility, and (confirmed by reading query-collector.py:
+# it never reads anything from the checked-out content repo) no need for
+# the 1.2GB checkout this job previously carried just to support the old
+# git push -- removed below along with it.
 name: GSC Query Collector
 
 on:
@@ -5,10 +32,15 @@ on:
     - cron: '0 0 * * 0'  # Every Sunday at 00:00 UTC
   workflow_dispatch:
 
+concurrency:
+  group: gsc-query-collector
+  cancel-in-progress: false
+
 jobs:
   update_queries:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false  # one subdomain's genuine failure must not cancel the other six mid-run
       matrix:
         subdomain:
           - www.aspose.org
@@ -24,13 +56,6 @@ jobs:
       - name: Checkout workflows repo
         uses: actions/checkout@v4
 
-      - name: Checkout content repo
-        uses: actions/checkout@v4
-        with:
-          repository: Aspose/aspose.org
-          token: ${{ secrets.REPO_TOKEN }}
-          path: content-repo
-
       - name: Set up Python
         uses: actions/setup-python@v4
         with:
@@ -44,22 +69,82 @@ jobs:
       - name: Run keyword extraction for ${{ matrix.subdomain }}
         continue-on-error: true  # GSC 403 = property not yet added to service account; skip gracefully
         run: |
+          mkdir -p "$RUNNER_TEMP/keywords"
           python scripts/google/query-collector.py \
             --subdomain ${{ matrix.subdomain }} \
-            --base-dir content-repo/keywords
+            --base-dir "$RUNNER_TEMP/keywords"
 
-      - name: Commit and push keywords for ${{ matrix.subdomain }}
-        working-directory: content-repo
+      - name: Push keywords for ${{ matrix.subdomain }} via the Contents API (no git, no checkout)
+        env:
+          GH_TOKEN: ${{ secrets.REPO_TOKEN }}
         run: |
-          git config --global user.name "GitHub Actions"
-          git config --global user.email "actions@github.com"
-          git remote set-url origin https://x-access-token:${{ secrets.REPO_TOKEN }}@github.com/Aspose/aspose.org.git
-          git pull --rebase --autostash origin main
-          git add keywords/
-          git diff --cached --quiet || git commit -m "Update queries for ${{ matrix.subdomain }}"
-          for i in 1 2 3 4 5; do
-            git push origin main && break
-            echo "Push attempt $i failed, retrying after backoff..."
-            sleep $((i * 5))
-            git pull --rebase --autostash origin main
-          done
+          set -euo pipefail
+
+          FILE="$RUNNER_TEMP/keywords/${{ matrix.subdomain }}.json"
+          PATH_IN_REPO="keywords/${{ matrix.subdomain }}.json"
+          REPO="Aspose/aspose.org"
+
+          if [ ! -s "$FILE" ]; then
+            echo "No data produced for ${{ matrix.subdomain }} this run -- nothing to push."
+            exit 0
+          fi
+
+          B64_NEW=$(base64 -w0 "$FILE")
+
+          # Read the CURRENT remote state right before writing -- not
+          # whatever existed when this job started minutes ago. Each
+          # subdomain's file is exclusively written by this one matrix job
+          # (confirmed: the only other writer anywhere under keywords/
+          # touches different, product-named files), so a sha mismatch here
+          # should be rare; if it ever happens, one retry against the
+          # freshly-read sha is safe specifically because of that
+          # exclusivity -- there is nothing of someone else's to clobber.
+          put_once() {
+            local sha_args=()
+            if CURRENT=$(gh api "repos/$REPO/contents/$PATH_IN_REPO?ref=main" 2>/dev/null); then
+              CURRENT_SHA=$(echo "$CURRENT" | jq -r '.sha')
+              CURRENT_B64=$(echo "$CURRENT" | jq -r '.content' | tr -d '\n')
+              if [ "$CURRENT_B64" = "$B64_NEW" ]; then
+                echo "origin/main already has this content for ${{ matrix.subdomain }}. No push needed."
+                return 2
+              fi
+              sha_args=(--field "sha=$CURRENT_SHA")
+            fi
+            gh api --method PUT "repos/$REPO/contents/$PATH_IN_REPO" \
+              --field "message=Update queries for ${{ matrix.subdomain }}" \
+              --field "content=$B64_NEW" \
+              --field "committer[name]=GitHub Actions" \
+              --field "committer[email]=actions@github.com" \
+              "${sha_args[@]}" > /dev/null
+          }
+
+          # NOTE: `rc=$?` must be captured inside an explicit `else` -- per
+          # POSIX, `if cmd; then ...; fi` with no `else` resets $? to 0 when
+          # cmd fails, so a bare `rc=$?` placed after the `fi` would always
+          # read 0 and could never tell "real failure" (1) apart from
+          # "no-op, nothing to push" (2). Confirmed by testing both forms
+          # directly before relying on this.
+          if put_once; then
+            echo "Pushed $PATH_IN_REPO."
+            exit 0
+          else
+            rc=$?
+          fi
+          if [ "$rc" -eq 2 ]; then
+            exit 0
+          fi
+
+          echo "First attempt rejected (sha changed concurrently) -- re-reading and retrying once."
+          if put_once; then
+            echo "Pushed $PATH_IN_REPO on retry."
+            exit 0
+          else
+            rc2=$?
+          fi
+          if [ "$rc2" -eq 2 ]; then
+            echo "origin/main already has this content for ${{ matrix.subdomain }} (confirmed on retry). No push needed."
+            exit 0
+          fi
+
+          echo "::error::Could not push $PATH_IN_REPO after a retry. ${{ matrix.subdomain }}'s path should be exclusively written by this workflow -- a second conflict is unexpected and needs a human look (not a transient race, since this path has no known other writer)."
+          exit 1

@@ -109,6 +109,23 @@
 #   4. A new --summary-json artifact (per-entry category + counts) is uploaded
 #      and rendered into $GITHUB_STEP_SUMMARY for at-a-glance visibility --
 #      previously the only output was a one-line stdout string.
+#
+# 2026-12-04: the direct `git push` had no retry, so any run whose push
+# landed while another commit was in flight on Aspose/aspose.org (a frequent
+# event there -- other bots push often, and data/package_registry.json is
+# occasionally hand-edited too) failed outright with a plain non-fast-forward
+# rejection -- see run 47293371133 and the same recurring failure in issues
+# #92/#76/#74, none of which were ever actually fixed (a later scheduled run
+# just happened to succeed each time). Fixed by syncing with `git pull
+# --rebase --autostash` before committing and retrying the push itself (up to
+# 5 attempts, bounded, only for a literal non-fast-forward rejection) with a
+# re-fetch+rebase between attempts. An explicit JSON/no-unmerged-paths check
+# runs after every rebase, because `git pull --rebase --autostash` can return
+# exit 0 even when restoring the autostash left conflict markers in the file
+# -- this is deliberately NOT trusted to fail loudly on its own. Checkout
+# depth bumped from the default 1 to 50 as cheap, modest insurance (not a
+# guarantee against a full history rewrite, which nothing short of a full
+# clone would be).
 
 name: Registry Watch (all registered package registries)
 
@@ -150,6 +167,7 @@ jobs:
         with:
           repository: Aspose/aspose.org
           token: ${{ secrets.REPO_TOKEN || secrets.GH_TOKEN }}
+          fetch-depth: 50
 
       - uses: actions/setup-python@v5
         with:
@@ -203,15 +221,93 @@ jobs:
       - name: Commit and push directly (no PR, no human step, either tier)
         if: steps.watch.outcome == 'success'
         run: |
+          set -euo pipefail
+
+          verify_registry_ok() {
+            # Catches two distinct failure modes that can otherwise leave bad
+            # data staged without the triggering command's own exit code
+            # reflecting it: (a) an autostash-pop conflict after `git pull
+            # --rebase --autostash` reports exit 0 even when it leaves
+            # conflict markers behind, and (b) belt-and-suspenders validation
+            # that the file we're about to push is still parseable JSON.
+            if [ -n "$(git ls-files --unmerged)" ]; then
+              echo "::error::Unresolved merge conflict in the working tree after syncing with origin/main. Not proceeding -- needs a human."
+              return 1
+            fi
+            if ! python -c "import json; json.load(open('data/package_registry.json', encoding='utf-8'))" 2>/dev/null; then
+              echo "::error::data/package_registry.json is not valid JSON after syncing with origin/main. Not proceeding -- needs a human."
+              return 1
+            fi
+          }
+
           if git diff --quiet -- data/package_registry.json; then
             echo "No changes to commit."
             exit 0
           fi
+
           git config user.name "registry-watch-bot"
-          git config user.email "noreply@anthropic.com"
+          git config user.email "registry-watch-bot@users.noreply.github.com"
+
+          # Sync to the current tip of main BEFORE committing, to shrink the
+          # race window as much as possible. --autostash safely parks the
+          # watcher's uncommitted edit around the rebase and restores it
+          # afterwards.
+          if ! git pull --rebase --autostash origin main; then
+            echo "::error::Could not sync with origin/main before committing (git error, see log above)."
+            exit 1
+          fi
+          verify_registry_ok
+
+          # The watcher's change may already be identical to what just landed
+          # on main (another process made the same observation first) --
+          # nothing left to commit is a clean no-op, not a failure.
+          if git diff --quiet -- data/package_registry.json; then
+            echo "origin/main already has this change. No commit needed."
+            exit 0
+          fi
+
           git add data/package_registry.json
           git commit -m "chore(package-registry): automated registry-watch update (MT075-T7/T9/T10)"
-          git push origin HEAD:main
+
+          # main moves fast here (other bots push constantly -- confirmed
+          # bursts of several unrelated commits within under a minute, plus
+          # data/package_registry.json itself is sometimes hand-edited), so a
+          # bare `git push` is a predictable, recurring, non-fast-forward
+          # false failure, not a real problem with the registry data (see run
+          # 47293371133 and issues #92/#76/#74). Bounded retry with rebase;
+          # only retries the specific "someone else moved main" case --
+          # anything else (auth, network, a real conflict) fails fast.
+          PUSHED=0
+          for attempt in 1 2 3 4 5; do
+            if [ "$attempt" -gt 1 ]; then
+              if ! git fetch origin main; then
+                echo "::error::git fetch origin main failed on retry $attempt (see log above) -- not a push race, not retrying further."
+                exit 1
+              fi
+              if ! git rebase origin/main; then
+                echo "::error::Rebase onto origin/main conflicted -- something else changed data/package_registry.json concurrently (possibly a hand edit). Not retrying further."
+                git rebase --abort
+                exit 1
+              fi
+              verify_registry_ok
+            fi
+            if PUSH_ERR=$(git push origin HEAD:main 2>&1); then
+              PUSHED=1
+              break
+            fi
+            echo "$PUSH_ERR"
+            if ! echo "$PUSH_ERR" | grep -q '\[rejected\]'; then
+              echo "::error::git push failed for a reason that isn't a non-fast-forward race (see output above) -- not retrying further."
+              exit 1
+            fi
+            echo "Push attempt $attempt/5 rejected (concurrent push to Aspose/aspose.org main) -- retrying after backoff."
+            sleep $(( (2 ** attempt) + (RANDOM % 3) ))
+          done
+
+          if [ "$PUSHED" != "1" ]; then
+            echo "::error::Could not push to Aspose/aspose.org main after 5 attempts -- persistent contention or an unresolved error."
+            exit 1
+          fi
 
       # MT074 W2 -- RELEASE TRIGGER. Non-blocking and issue-only (see header): one
       # `fleet_drift.py --release-trigger` per product whose registry entry changed this run.
