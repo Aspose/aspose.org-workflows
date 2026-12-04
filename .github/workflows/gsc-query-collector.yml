@@ -1,36 +1,53 @@
 # gsc-query-collector.yml
 #
-# 2026-12-04: the push-retry loop used to end its failure path on
-# `git pull --rebase --autostash` -- which can itself exit 0 even when the
-# push it was "retrying" never succeeded, so an exhausted retry could
-# silently report the job (and this matrix cell) as successful while never
-# having pushed. On top of that, this is a 7-way matrix pushing to the same
-# branch every run, so the 7 sibling jobs raced each other on every single
-# run, not just against other bots on Aspose/aspose.org.
+# 2026-12-04 (follow-up): a real production pilot dispatch of this workflow
+# proved that even after switching to the Contents API, 3 of 7 subdomains
+# still failed with an HTTP 409 -- even after their one retry (see pilot run
+# 47334759193). Root cause, confirmed by diffing full 40-character SHAs (not
+# guessed): the "sha" GitHub reports in that 409 is `main`'s HEAD *commit*
+# SHA, not the target file's blob SHA -- the Contents API's PUT builds a new
+# commit with parent = current branch HEAD and does a ref-level
+# compare-and-swap to advance `main`. So even though every subdomain writes a
+# *different file path*, concurrent PUTs from sibling matrix jobs can still
+# collide at that ref-advance step. The three jobs that failed collided with
+# their own siblings (www/reference/kb pushed within the same ~10 seconds) --
+# this is not a rare external event, it is guaranteed on every scheduled run,
+# since all 7 matrix jobs always start together and reach their push step
+# within seconds of each other.
 #
-# Fixed by switching the push mechanism entirely: each subdomain's
-# keywords/<subdomain>.json is confirmed (via Aspose/aspose.org's real
-# commit history, and by reading query-collector.py's write path) to be
-# exclusively written by this one workflow's corresponding matrix job --
-# nothing else ever touches that specific filename, and the script itself
-# does a fresh overwrite with no merge/read of prior content. That makes
-# this exactly the case GitHub's Contents API
-# (PUT /repos/{owner}/{repo}/contents/{path}) is for: an atomic, server-side,
-# file-scoped compare-and-swap (the `sha` precondition), not git's ref-level
-# check. An unrelated commit anywhere else in Aspose/aspose.org -- the
-# actual cause of every race seen here -- cannot trigger a conflict under
-# this mechanism at all, and neither can a sibling matrix job, since every
-# subdomain writes a different path. No git CLI, no shallow clone, no
-# rebase/autostash fragility, and (confirmed by reading query-collector.py:
-# it never reads anything from the checked-out content repo) no need for
-# the 1.2GB checkout this job previously carried just to support the old
-# git push -- removed below along with it.
+# Fixed by collapsing the 7-way parallel matrix into ONE sequential job that
+# processes all 7 subdomains in-process, one at a time: extraction then push,
+# fully complete, before moving to the next. This eliminates the self-
+# collision BY CONSTRUCTION (no two pushes from this workflow are ever
+# concurrent again) instead of statistically retrying around a race that
+# still exists. This job runs weekly and is not latency-sensitive; pilot run
+# 47334759193's 7 parallel matrix cells (each: checkout + setup-python + pip
+# install + GSC extraction + push) completed in 12-24 seconds each, so going
+# sequential (and paying checkout/setup/install once instead of x7) costs low
+# single-digit minutes, not an operationally significant delay.
+#
+# Accepted trade-off: a runner-level problem (network blip, eviction)
+# mid-run now risks that run's remaining, not-yet-reached subdomains instead
+# of just one, and GitHub's native "re-run failed matrix cell" no longer
+# applies. Mitigated with the `subdomain` workflow_dispatch input below (lets
+# you rerun just one named subdomain) and a $GITHUB_STEP_SUMMARY table.
+#
+# Also closes a silent-success risk of the same shape as the bug fixed
+# earlier in this file's push logic: if GSC extraction fails for literally
+# every subdomain in one run (e.g. an expired GOOGLE_CREDENTIALS_JSON), that
+# must not look identical to "7 unrelated per-property 403s" and report the
+# job green -- see the "systemic failure" check below.
 name: GSC Query Collector
 
 on:
   schedule:
     - cron: '0 0 * * 0'  # Every Sunday at 00:00 UTC
   workflow_dispatch:
+    inputs:
+      subdomain:
+        description: 'Rerun just one subdomain (e.g. docs.aspose.org) instead of all 7 -- leave blank for the normal full run'
+        required: false
+        default: ''
 
 concurrency:
   group: gsc-query-collector
@@ -39,19 +56,11 @@ concurrency:
 jobs:
   update_queries:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false  # one subdomain's genuine failure must not cancel the other six mid-run
-      matrix:
-        subdomain:
-          - www.aspose.org
-          - products.aspose.org
-          - docs.aspose.org
-          - kb.aspose.org
-          - blog.aspose.org
-          - reference.aspose.org
-          - websites.aspose.org
+    timeout-minutes: 15  # sized from pilot run 47334759193's measured per-subdomain timing (12-24s each), not guessed
     env:
       GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+      GH_TOKEN: ${{ secrets.REPO_TOKEN }}
+      SUBDOMAIN_OVERRIDE: ${{ github.event.inputs.subdomain }}
     steps:
       - name: Checkout workflows repo
         uses: actions/checkout@v4
@@ -66,85 +75,185 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install google-api-python-client google-auth google-auth-oauthlib google-auth-httplib2
 
-      - name: Run keyword extraction for ${{ matrix.subdomain }}
-        continue-on-error: true  # GSC 403 = property not yet added to service account; skip gracefully
+      - name: Extract and push keywords for each subdomain, one at a time (sequential by design -- see header)
+        id: collect_and_push
         run: |
-          mkdir -p "$RUNNER_TEMP/keywords"
-          python scripts/google/query-collector.py \
-            --subdomain ${{ matrix.subdomain }} \
-            --base-dir "$RUNNER_TEMP/keywords"
-
-      - name: Push keywords for ${{ matrix.subdomain }} via the Contents API (no git, no checkout)
-        env:
-          GH_TOKEN: ${{ secrets.REPO_TOKEN }}
-        run: |
-          set -euo pipefail
-
-          FILE="$RUNNER_TEMP/keywords/${{ matrix.subdomain }}.json"
-          PATH_IN_REPO="keywords/${{ matrix.subdomain }}.json"
+          set -uo pipefail
           REPO="Aspose/aspose.org"
-
-          if [ ! -s "$FILE" ]; then
-            echo "No data produced for ${{ matrix.subdomain }} this run -- nothing to push."
-            exit 0
+          SUBDOMAINS=(www.aspose.org products.aspose.org docs.aspose.org kb.aspose.org blog.aspose.org reference.aspose.org websites.aspose.org)
+          if [ -n "${SUBDOMAIN_OVERRIDE:-}" ]; then
+            SUBDOMAINS=("$SUBDOMAIN_OVERRIDE")
           fi
 
-          B64_NEW=$(base64 -w0 "$FILE")
+          EXTRACTION_FAILED=()
+          PUSH_FAILED=()
+          PUSHED_OK=()
 
-          # Read the CURRENT remote state right before writing -- not
-          # whatever existed when this job started minutes ago. Each
-          # subdomain's file is exclusively written by this one matrix job
-          # (confirmed: the only other writer anywhere under keywords/
-          # touches different, product-named files), so a sha mismatch here
-          # should be rare; if it ever happens, one retry against the
-          # freshly-read sha is safe specifically because of that
-          # exclusivity -- there is nothing of someone else's to clobber.
+          # Returns: 0 pushed, 2 no-op (origin already matches), 3 retryable
+          # ref-level conflict, 1 non-retryable (auth/malformed/unknown).
           put_once() {
-            local sha_args=()
-            if CURRENT=$(gh api "repos/$REPO/contents/$PATH_IN_REPO?ref=main" 2>/dev/null); then
-              CURRENT_SHA=$(echo "$CURRENT" | jq -r '.sha')
-              CURRENT_B64=$(echo "$CURRENT" | jq -r '.content' | tr -d '\n')
-              if [ "$CURRENT_B64" = "$B64_NEW" ]; then
-                echo "origin/main already has this content for ${{ matrix.subdomain }}. No push needed."
+            local subdomain="$1" file="$2" path_in_repo="$3"
+            local b64_new current current_sha current_b64 sha_args put_err
+
+            if ! b64_new=$(base64 -w0 "$file" 2>&1); then
+              echo "::error::base64 encoding failed for $subdomain ($file): $b64_new"
+              return 1
+            fi
+            if [ -z "$b64_new" ]; then
+              echo "::error::base64 encoding of $file produced empty output for $subdomain -- refusing to push empty content."
+              return 1
+            fi
+
+            sha_args=()
+            if current=$(gh api "repos/$REPO/contents/$path_in_repo?ref=main" 2>/dev/null); then
+              if ! current_sha=$(echo "$current" | jq -r '.sha') || [ -z "$current_sha" ] || [ "$current_sha" = "null" ]; then
+                echo "::error::Could not read a usable sha for $subdomain's current content -- refusing to push without a valid precondition."
+                return 1
+              fi
+              current_b64=$(echo "$current" | jq -r '.content' | tr -d '\n')
+              if [ "$current_b64" = "$b64_new" ]; then
+                echo "origin/main already has this content for $subdomain. No push needed."
                 return 2
               fi
-              sha_args=(--field "sha=$CURRENT_SHA")
+              sha_args=(--field "sha=$current_sha")
             fi
-            gh api --method PUT "repos/$REPO/contents/$PATH_IN_REPO" \
-              --field "message=Update queries for ${{ matrix.subdomain }}" \
-              --field "content=$B64_NEW" \
-              --field "committer[name]=GitHub Actions" \
-              --field "committer[email]=actions@github.com" \
-              "${sha_args[@]}" > /dev/null
+
+            if put_err=$(gh api --method PUT "repos/$REPO/contents/$path_in_repo" \
+                --field "message=Update queries for $subdomain" \
+                --field "content=$b64_new" \
+                --field "committer[name]=GitHub Actions" \
+                --field "committer[email]=actions@github.com" \
+                "${sha_args[@]}" 2>&1 >/dev/null); then
+              return 0
+            fi
+            echo "$put_err"
+            if echo "$put_err" | grep -qi '409\|is at .* but expected'; then
+              return 3
+            fi
+            return 1
           }
 
-          # NOTE: `rc=$?` must be captured inside an explicit `else` -- per
-          # POSIX, `if cmd; then ...; fi` with no `else` resets $? to 0 when
-          # cmd fails, so a bare `rc=$?` placed after the `fi` would always
-          # read 0 and could never tell "real failure" (1) apart from
-          # "no-op, nothing to push" (2). Confirmed by testing both forms
-          # directly before relying on this.
-          if put_once; then
-            echo "Pushed $PATH_IN_REPO."
-            exit 0
-          else
-            rc=$?
-          fi
-          if [ "$rc" -eq 2 ]; then
-            exit 0
+          # Retries ONLY a ref-level conflict (rc 3) -- the one case a retry
+          # can actually fix, now that this workflow's own pushes never run
+          # concurrently with each other. A non-retryable error (rc 1) fails
+          # immediately instead of burning the whole budget on something
+          # retrying can't fix. `rc=$?` is captured inside an explicit
+          # `else` -- per POSIX, `if cmd; then ...; fi` with no `else`
+          # resets $? to 0 when cmd fails, which would make rc unreliable.
+          push_with_retry() {
+            local subdomain="$1" file="$2" path_in_repo="$3"
+            local attempt rc
+            for attempt in 1 2 3; do
+              if [ "$attempt" -gt 1 ]; then
+                echo "Push attempt $attempt/3 for $subdomain -- retrying after backoff (previous attempt hit a ref-level conflict on main)."
+                sleep $(( attempt + (RANDOM % 3) ))
+              fi
+              if put_once "$subdomain" "$file" "$path_in_repo"; then
+                echo "Pushed $path_in_repo."
+                return 0
+              else
+                rc=$?
+              fi
+              case "$rc" in
+                2) return 0 ;;
+                3) continue ;;
+                *) echo "::error::Could not push $path_in_repo -- non-retryable error (see output above), not retrying further."
+                   return 1 ;;
+              esac
+            done
+            echo "::error::Could not push $path_in_repo after 3 attempts -- persistent ref-level contention (unexpected; this path has no known other writer)."
+            return 1
+          }
+
+          for subdomain in "${SUBDOMAINS[@]}"; do
+            echo "::group::$subdomain"
+            mkdir -p "$RUNNER_TEMP/keywords"
+            FILE="$RUNNER_TEMP/keywords/$subdomain.json"
+            rm -f "$FILE"
+
+            if ! python scripts/google/query-collector.py --subdomain "$subdomain" --base-dir "$RUNNER_TEMP/keywords"; then
+              echo "::warning::Keyword extraction failed for $subdomain (likely GSC 403 -- property not yet added to the service account) -- skipping, continuing with the rest."
+              EXTRACTION_FAILED+=("$subdomain")
+              echo "::endgroup::"
+              continue
+            fi
+
+            if [ ! -s "$FILE" ]; then
+              echo "No data produced for $subdomain this run -- nothing to push."
+              echo "::endgroup::"
+              continue
+            fi
+
+            if ! python -c "import json; json.load(open('$FILE', encoding='utf-8'))" 2>/dev/null; then
+              echo "::error::$FILE is not valid JSON -- refusing to push, treating as an extraction failure for $subdomain."
+              EXTRACTION_FAILED+=("$subdomain")
+              echo "::endgroup::"
+              continue
+            fi
+
+            if push_with_retry "$subdomain" "$FILE" "keywords/$subdomain.json"; then
+              PUSHED_OK+=("$subdomain")
+            else
+              PUSH_FAILED+=("$subdomain")
+            fi
+            echo "::endgroup::"
+          done
+
+          {
+            echo "### GSC Query Collector -- run summary"
+            echo "- Pushed: ${PUSHED_OK[*]:-(none)}"
+            echo "- Extraction failed/skipped: ${EXTRACTION_FAILED[*]:-(none)}"
+            echo "- Push failed: ${PUSH_FAILED[*]:-(none)}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # A handful of individual extraction failures is tolerated
+          # (expected steady-state: a property not yet onboarded to the
+          # service account, same as the old continue-on-error). ALL SEVEN
+          # failing in the same run is a different signal -- almost
+          # certainly systemic (bad/expired GOOGLE_CREDENTIALS_JSON, a GSC
+          # API outage, a script bug) masquerading as "7 unrelated
+          # per-property skips."
+          if [ "${#EXTRACTION_FAILED[@]}" -eq "${#SUBDOMAINS[@]}" ]; then
+            echo "::error::Extraction failed for every subdomain in this run -- this looks systemic (bad credentials, GSC API outage, or a script bug), not per-property 403s. Failing the job instead of reporting a silent, misleading success."
+            echo "failed_subdomains=ALL (systemic extraction failure)" >> "$GITHUB_OUTPUT"
+            exit 1
           fi
 
-          echo "First attempt rejected (sha changed concurrently) -- re-reading and retrying once."
-          if put_once; then
-            echo "Pushed $PATH_IN_REPO on retry."
-            exit 0
-          else
-            rc2=$?
-          fi
-          if [ "$rc2" -eq 2 ]; then
-            echo "origin/main already has this content for ${{ matrix.subdomain }} (confirmed on retry). No push needed."
-            exit 0
+          if [ "${#PUSH_FAILED[@]}" -gt 0 ]; then
+            echo "::error::Failed to push keywords for: ${PUSH_FAILED[*]}"
+            echo "failed_subdomains=${PUSH_FAILED[*]}" >> "$GITHUB_OUTPUT"
+            exit 1
           fi
 
-          echo "::error::Could not push $PATH_IN_REPO after a retry. ${{ matrix.subdomain }}'s path should be exclusively written by this workflow -- a second conflict is unexpected and needs a human look (not a transient race, since this path has no known other writer)."
-          exit 1
+      - name: Open or update a tracking issue if this run itself failed (on this repo, matching house convention)
+        if: failure()
+        run: |
+          gh label create gsc-query-collector-failure --repo Aspose/aspose.org-workflows \
+            --color d73a4a --description "gsc-query-collector.yml run failed" 2>/dev/null || true
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          FAILED="${{ steps.collect_and_push.outputs.failed_subdomains || 'see run log' }}"
+          BODY=$(cat <<EOF
+          Run failed: $RUN_URL
+          Trigger: ${{ github.event_name }} at $(date -u +%Y-%m-%dT%H:%M:%SZ)
+          Subdomains that failed to push: $FAILED
+          EOF
+          )
+          EXISTING=$(gh issue list --repo Aspose/aspose.org-workflows --label gsc-query-collector-failure --state open --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --repo Aspose/aspose.org-workflows --body "$BODY"
+          else
+            gh issue create --repo Aspose/aspose.org-workflows \
+              --title "gsc-query-collector.yml is failing" \
+              --label gsc-query-collector-failure \
+              --body "$BODY"
+          fi
+
+      - name: Close the failure-tracking issue if this run succeeded
+        if: success()
+        run: |
+          EXISTING=$(gh issue list --repo Aspose/aspose.org-workflows --label gsc-query-collector-failure --state open --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --repo Aspose/aspose.org-workflows \
+              --body "Resolved -- this run (${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) completed successfully."
+            gh issue close "$EXISTING" --repo Aspose/aspose.org-workflows
+          fi
