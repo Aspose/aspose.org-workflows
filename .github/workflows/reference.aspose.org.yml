@@ -274,6 +274,7 @@ jobs:
             content/reference.aspose.org/*/_index.md
             content/reference.aspose.org/*/*/_index.md
             content/reference.aspose.org/*/*/*/_index.md
+            content/reference.aspose.org/en/ai-agents.md
           sparse-checkout-cone-mode: false
 
       - name: Setup Hugo
@@ -331,6 +332,7 @@ jobs:
             content/reference.aspose.org/en/*/*/_index.md
             content/reference.aspose.org/en/*/*/*.md
             content/reference.aspose.org/en/*/*/*/*.md
+            content/reference.aspose.org/en/ai-agents.md
           sparse-checkout-cone-mode: false
 
       # pdf/java: Index.md next to _index.md is the ST-329 defect (parked by the owner): about 666 of its pages have
