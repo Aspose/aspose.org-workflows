@@ -4,16 +4,16 @@
   "previous_sha": "80ac30446e8bd5b5090ad36abb20da93e933ba95",
   "detected_at": "2026-12-06T12:55:39.643333+00:00",
   "global_change": false,
-  "state": "staging",
+  "state": "production",
   "staged_workflows": [
     {
       "workflow": "reference.aspose.org.yml",
       "staging_trigger_time": "2026-12-06T12:55:52Z",
-      "staging_run_id": null,
-      "staging_status": "triggered",
-      "production_trigger_time": null,
+      "staging_run_id": 47652006694,
+      "staging_status": "success",
+      "production_trigger_time": "2026-12-06T18:28:23Z",
       "production_run_id": null,
-      "production_status": "pending"
+      "production_status": "triggered"
     }
   ],
   "production_only_workflows": [],
