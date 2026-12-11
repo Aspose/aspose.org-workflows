@@ -1,0 +1,31 @@
+name: locale-table-parity-weekly
+
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Aspose/aspose.org
+          path: aspose.org
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Report-only locale table parity scan
+        working-directory: aspose.org
+        run: |
+          PYTHONPATH=scripts/pipeline python scripts/pipeline/commands/content/locale_table_repair.py check --all --site reference.aspose.org | tee "$RUNNER_TEMP/locale-table-parity.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: locale-table-parity
+          path: ${{ runner.temp }}/locale-table-parity.txt
+          retention-days: 90
