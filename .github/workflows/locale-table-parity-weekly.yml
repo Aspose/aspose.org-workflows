@@ -1,0 +1,39 @@
+name: locale-table-parity-weekly
+
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Aspose/aspose.org
+          path: aspose.org
+          token: ${{ secrets.REPO_TOKEN || secrets.GH_TOKEN }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Report-only locale table parity scan
+        working-directory: aspose.org
+        run: |
+          set +e
+          PYTHONPATH=scripts/pipeline python scripts/pipeline/commands/content/locale_table_repair.py check --all --site reference.aspose.org --out "$RUNNER_TEMP/locale-table-parity.json" | tee "$RUNNER_TEMP/locale-table-parity.txt"
+          rc=${PIPESTATUS[0]}
+          # check exits 1 when defects are found (report-only, expected); any other code is a crash
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then echo "check crashed rc=$rc"; exit 1; fi
+          test -s "$RUNNER_TEMP/locale-table-parity.json" || { echo "no report written"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: locale-table-parity
+          path: |
+            ${{ runner.temp }}/locale-table-parity.txt
+            ${{ runner.temp }}/locale-table-parity.json
+          retention-days: 90
