@@ -4,7 +4,7 @@
   "previous_sha": "a9511ed407e3383d0f6866b4c8ead01c10615b7c",
   "detected_at": "2026-12-12T19:19:25.133610+00:00",
   "global_change": false,
-  "state": "production",
+  "state": "completed",
   "staged_workflows": [
     {
       "workflow": "blog.aspose.org.yml",
@@ -12,8 +12,8 @@
       "staging_run_id": 49015404667,
       "staging_status": "success",
       "production_trigger_time": "2026-12-13T03:47:59Z",
-      "production_run_id": null,
-      "production_status": "triggered"
+      "production_run_id": 49063355988,
+      "production_status": "success"
     },
     {
       "workflow": "docs.aspose.org.yml",
@@ -21,8 +21,8 @@
       "staging_run_id": 49015415372,
       "staging_status": "success",
       "production_trigger_time": "2026-12-13T03:48:06Z",
-      "production_run_id": null,
-      "production_status": "triggered"
+      "production_run_id": 49063364914,
+      "production_status": "success"
     },
     {
       "workflow": "kb.aspose.org.yml",
@@ -30,8 +30,8 @@
       "staging_run_id": 49015426661,
       "staging_status": "success",
       "production_trigger_time": "2026-12-13T03:48:12Z",
-      "production_run_id": null,
-      "production_status": "triggered"
+      "production_run_id": 49063374323,
+      "production_status": "success"
     },
     {
       "workflow": "products.aspose.org.yml",
@@ -39,8 +39,8 @@
       "staging_run_id": 49015438381,
       "staging_status": "success",
       "production_trigger_time": "2026-12-13T03:48:19Z",
-      "production_run_id": null,
-      "production_status": "triggered"
+      "production_run_id": 49063383574,
+      "production_status": "success"
     },
     {
       "workflow": "reference.aspose.org.yml",
@@ -48,8 +48,8 @@
       "staging_run_id": 49015451485,
       "staging_status": "success",
       "production_trigger_time": "2026-12-13T03:48:25Z",
-      "production_run_id": null,
-      "production_status": "triggered"
+      "production_run_id": 49063392389,
+      "production_status": "success"
     },
     {
       "workflow": "releases.aspose.org.yml",
@@ -57,12 +57,12 @@
       "staging_run_id": 49015464564,
       "staging_status": "success",
       "production_trigger_time": "2026-12-13T03:48:32Z",
-      "production_run_id": null,
-      "production_status": "triggered"
+      "production_run_id": 49063401484,
+      "production_status": "success"
     }
   ],
   "production_only_workflows": [],
-  "completed_at": null,
+  "completed_at": "2026-12-13T18:46:09.264684+00:00",
   "failed_at": null,
   "error": null
 }
