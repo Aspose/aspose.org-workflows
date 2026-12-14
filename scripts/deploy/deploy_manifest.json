@@ -4,7 +4,7 @@
   "previous_sha": "0bcf7cd16713ba6c2d0f6916a388e7d5dffb9e9d",
   "detected_at": "2026-12-13T18:52:26.605362+00:00",
   "global_change": false,
-  "state": "production",
+  "state": "completed",
   "staged_workflows": [
     {
       "workflow": "releases.aspose.org.yml",
@@ -12,12 +12,12 @@
       "staging_run_id": 49149581891,
       "staging_status": "success",
       "production_trigger_time": "2026-12-14T05:27:41Z",
-      "production_run_id": null,
-      "production_status": "triggered"
+      "production_run_id": 49219562618,
+      "production_status": "success"
     }
   ],
   "production_only_workflows": [],
-  "completed_at": null,
+  "completed_at": "2026-12-14T05:31:52.064072+00:00",
   "failed_at": null,
   "error": null
 }
