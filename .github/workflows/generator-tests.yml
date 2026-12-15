@@ -1,0 +1,93 @@
+name: llms Generator Tests
+
+# PUBLIC EXECUTION. This is the reviewed template for Aspose/aspose.org-workflows/.github/workflows/generator-tests.yml.
+# The deployed copy must stay byte-identical to this file (scripts/ci/checks/check_workflow_drift.py).
+#
+# WHY IT MOVED: the job used to run on every push to main that touched the generator, billed against the private
+# aspose.org repo's metered minutes. This copy runs from the public aspose.org-workflows repo (free minutes) against
+# Aspose/aspose.org main, daily and on dispatch. Trade-off: a public repo cannot be triggered by a push to the private
+# repo, so a generator, mapping or family-data break is seen within a day rather than at the push. The same trade was
+# made for llms-generation (MT069 HC-22).
+#
+# Required secret: REPO_TOKEN (read access to Aspose/aspose.org). The checkout does not persist the token.
+#
+# What it guards:
+#   - scripts/generator/tests: the llms generator, the stale detector, the mapping sync and the guards.
+#   - mapping.json lists every family and platform that exists in content/ (a missing entry renders as a blank
+#     description in llms.txt), and no family or platform description names a platform (sync_mapping --check).
+#   - family_descriptions.json's English capability text stays truthful to each family's published platforms
+#     (FAMDESC-TRUTHGAP-001 / S-131; check_family_description_truth.py, blocking).
+#
+# The checkout is sparse. Every file the tests import or read must be listed. scripts/pipeline/lib is listed
+# file-by-file: only lib/spdx.py (imported by build_agent_guidance.py) and the empty lib/__init__.py are needed.
+
+on:
+  schedule:
+    - cron: '41 6 * * *'   # daily, 06:41 UTC
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch, tag or full SHA of Aspose/aspose.org to test'
+        required: false
+        default: 'main'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: generator-tests
+  cancel-in-progress: false
+
+jobs:
+  generator-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out the private repo at the requested ref
+        uses: actions/checkout@v4
+        with:
+          repository: Aspose/aspose.org
+          ref: ${{ github.event.inputs.ref || 'main' }}
+          token: ${{ secrets.REPO_TOKEN }}
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: |
+            scripts/generator
+            scripts/pipeline/core
+            scripts/pipeline/lib/__init__.py
+            scripts/pipeline/lib/spdx.py
+            .github/workflows/llms-generation.yml
+            content/*/en/*/_index.md
+            content/*/en/*/*/_index.md
+            content/blog.aspose.org/*/_index.md
+            content/blog.aspose.org/*/*/_index.md
+            data/package_registry.json
+            data/products.json
+            data/family_descriptions.json
+            scripts/ci/checks/check_family_description_truth.py
+            scripts/ci/checks/tests/test_check_family_description_truth.py
+            knowledge
+            layouts/shortcodes/package-install.html
+            layouts/shortcodes/package-install-inline.html
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: 'pip'
+          cache-dependency-path: scripts/generator/requirements.txt
+
+      - name: Set up venv
+        run: |
+          python -m venv .venv
+          echo "$(pwd)/.venv/bin" >> $GITHUB_PATH
+          .venv/bin/pip install --quiet pytest -r scripts/generator/requirements.txt
+
+      - name: Run scripts/generator/tests
+        run: python -m pytest scripts/generator/tests -q
+
+      - name: Run check_family_description_truth.py unit tests
+        run: python -m pytest scripts/ci/checks/tests/test_check_family_description_truth.py -q
+
+      - name: Check family_descriptions.json capability-truth (blocking)
+        run: python scripts/ci/checks/check_family_description_truth.py
