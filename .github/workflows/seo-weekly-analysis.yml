@@ -98,8 +98,74 @@ jobs:
               labels: 'seo-analysis',
             });
 
+            // This run's own structural_total/freeform_new, from the hidden
+            // marker weekly_analysis.py appends to the rendered markdown (see
+            // that script's module docstring). structural growth alone must
+            // never drive escalation -- it's expected portfolio growth, not
+            // a content-authoring regression; only the freeform count feeds
+            // the "weeks unaddressed" counter below.
+            const selfMatch = body.match(/<!--\s*seo-weekly-trend:\s*structural_total=(\d+)\s+freeform_new=(\d+)\s*-->/);
+            const structuralTotal = selfMatch ? parseInt(selfMatch[1], 10) : null;
+            const freeformNew = selfMatch ? parseInt(selfMatch[2], 10) : 0;
+
+            // The previous issue body (if one is still open) carries the
+            // running state this same step appended last time it ran --
+            // reports/ is gitignored and this workflow never commits, so the
+            // issue body is the only place week-over-week state can live.
+            let prevStructuralTotal = null;
+            let weeksUnaddressed = 0;
+            if (existing.length > 0) {
+              const prevMatch = existing[0].body.match(/<!--\s*seo-weekly-trend-state:\s*structural_total=(\d+)\s+freeform_unaddressed_weeks=(\d+)\s*-->/);
+              if (prevMatch) {
+                prevStructuralTotal = parseInt(prevMatch[1], 10);
+                weeksUnaddressed = parseInt(prevMatch[2], 10);
+              }
+            }
+            // Increments only while this run still has new freeform findings;
+            // resets once the baseline is updated / the finding is resolved
+            // (at which point this step stops firing at all, since noteworthy
+            // goes false and the whole issue-update step is skipped).
+            weeksUnaddressed = freeformNew > 0 ? weeksUnaddressed + 1 : 0;
+
+            const delta = (structuralTotal !== null && prevStructuralTotal !== null)
+              ? structuralTotal - prevStructuralTotal
+              : null;
+            const deltaText = delta === null
+              ? ''
+              : delta === 0
+                ? ' (no change since last update)'
+                : ` (${delta > 0 ? '+' : ''}${delta} since last update)`;
+
+            let trendSection = `\n\n---\n**Trend**: structural/templated bucket `
+              + `${structuralTotal !== null ? structuralTotal : 'n/a'}${deltaText}. `
+              + `This is informational only -- structural growth never escalates on its own.`;
+
+            const STALE_WEEKS = 4; // ~1 month of consecutive unresolved freeform updates
+            let staleNow = false;
+            if (weeksUnaddressed >= STALE_WEEKS) {
+              staleNow = true;
+              trendSection += `\n\n:warning: This freeform finding has now been updated `
+                + `${weeksUnaddressed} consecutive times without the baseline being refreshed `
+                + `-- consider reviewing \`scripts/ci/config/duplicate_titles_baseline.json\` `
+                + `or escalating.`;
+            }
+            trendSection += `\n\n<!-- seo-weekly-trend-state: structural_total=${structuralTotal !== null ? structuralTotal : 0} freeform_unaddressed_weeks=${weeksUnaddressed} -->`;
+
             const runLink = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
-            const fullBody = `${body}\n\nTriggered by: [workflow run](${runLink}) (Aspose/aspose.org-workflows, migrated public execution -- MT069 PHB-06).`;
+            const fullBody = `${body}\n\nTriggered by: [workflow run](${runLink}) (Aspose/aspose.org-workflows, migrated public execution -- MT069 PHB-06).${trendSection}`;
+
+            const labels = ['seo-analysis'];
+            if (staleNow) {
+              try {
+                await github.rest.issues.getLabel({ owner: 'Aspose', repo: 'aspose.org', name: 'seo-analysis-stale' });
+              } catch (e) {
+                await github.rest.issues.createLabel({
+                  owner: 'Aspose', repo: 'aspose.org', name: 'seo-analysis-stale',
+                  color: 'd93f0b', description: `Unresolved for ${STALE_WEEKS}+ consecutive weekly SEO analysis runs`,
+                });
+              }
+              labels.push('seo-analysis-stale');
+            }
 
             if (existing.length > 0) {
               await github.rest.issues.update({
@@ -107,6 +173,7 @@ jobs:
                 repo: 'aspose.org',
                 issue_number: existing[0].number,
                 body: fullBody,
+                labels: staleNow ? Array.from(new Set([...(existing[0].labels || []).map(l => l.name || l), 'seo-analysis-stale'])) : undefined,
               });
             } else {
               await github.rest.issues.create({
@@ -114,7 +181,7 @@ jobs:
                 repo: 'aspose.org',
                 title,
                 body: fullBody,
-                labels: ['seo-analysis'],
+                labels,
               });
             }
 
