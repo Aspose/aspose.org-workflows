@@ -18,8 +18,8 @@
     {
       "workflow": "releases.aspose.org.yml",
       "staging_trigger_time": "2026-12-17T10:48:46Z",
-      "staging_run_id": null,
-      "staging_status": "triggered",
+      "staging_run_id": 50035283527,
+      "staging_status": "success",
       "production_trigger_time": null,
       "production_run_id": null,
       "production_status": "pending"
