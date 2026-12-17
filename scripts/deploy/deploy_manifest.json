@@ -4,25 +4,25 @@
   "previous_sha": "11949cd7bbf8fb7786e6a7f84d3426f9cea2bbac",
   "detected_at": "2026-12-17T10:48:24.111226+00:00",
   "global_change": false,
-  "state": "staging",
+  "state": "production",
   "staged_workflows": [
     {
       "workflow": "reference.aspose.org.yml",
       "staging_trigger_time": "2026-12-17T10:48:39Z",
-      "staging_run_id": null,
-      "staging_status": "triggered",
-      "production_trigger_time": null,
+      "staging_run_id": 50035263525,
+      "staging_status": "success",
+      "production_trigger_time": "2026-12-17T16:13:04Z",
       "production_run_id": null,
-      "production_status": "pending"
+      "production_status": "triggered"
     },
     {
       "workflow": "releases.aspose.org.yml",
       "staging_trigger_time": "2026-12-17T10:48:46Z",
       "staging_run_id": 50035283527,
       "staging_status": "success",
-      "production_trigger_time": null,
+      "production_trigger_time": "2026-12-17T16:13:11Z",
       "production_run_id": null,
-      "production_status": "pending"
+      "production_status": "triggered"
     }
   ],
   "production_only_workflows": [],
