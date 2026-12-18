@@ -1,32 +1,77 @@
 {
-  "scan_id": "20261217-104824",
-  "content_sha": "b647aafb64cbe7653230a520e20ff2faa467aa25",
-  "previous_sha": "11949cd7bbf8fb7786e6a7f84d3426f9cea2bbac",
-  "detected_at": "2026-12-17T10:48:24.111226+00:00",
-  "global_change": false,
-  "state": "completed",
+  "scan_id": "20261218-102152",
+  "content_sha": "cdf40c893ad671a7fd739327272db246cd08248c",
+  "previous_sha": "b647aafb64cbe7653230a520e20ff2faa467aa25",
+  "detected_at": "2026-12-18T10:21:52.646583+00:00",
+  "global_change": true,
+  "state": "pending",
   "staged_workflows": [
     {
+      "workflow": "blog.aspose.org.yml",
+      "staging_trigger_time": null,
+      "staging_run_id": null,
+      "staging_status": "pending",
+      "production_trigger_time": null,
+      "production_run_id": null,
+      "production_status": "pending"
+    },
+    {
+      "workflow": "docs.aspose.org.yml",
+      "staging_trigger_time": null,
+      "staging_run_id": null,
+      "staging_status": "pending",
+      "production_trigger_time": null,
+      "production_run_id": null,
+      "production_status": "pending"
+    },
+    {
+      "workflow": "kb.aspose.org.yml",
+      "staging_trigger_time": null,
+      "staging_run_id": null,
+      "staging_status": "pending",
+      "production_trigger_time": null,
+      "production_run_id": null,
+      "production_status": "pending"
+    },
+    {
+      "workflow": "products.aspose.org.yml",
+      "staging_trigger_time": null,
+      "staging_run_id": null,
+      "staging_status": "pending",
+      "production_trigger_time": null,
+      "production_run_id": null,
+      "production_status": "pending"
+    },
+    {
       "workflow": "reference.aspose.org.yml",
-      "staging_trigger_time": "2026-12-17T10:48:39Z",
-      "staging_run_id": 50035263525,
-      "staging_status": "success",
-      "production_trigger_time": "2026-12-17T16:13:04Z",
-      "production_run_id": 50097901893,
-      "production_status": "success"
+      "staging_trigger_time": null,
+      "staging_run_id": null,
+      "staging_status": "pending",
+      "production_trigger_time": null,
+      "production_run_id": null,
+      "production_status": "pending"
     },
     {
       "workflow": "releases.aspose.org.yml",
-      "staging_trigger_time": "2026-12-17T10:48:46Z",
-      "staging_run_id": 50035283527,
-      "staging_status": "success",
-      "production_trigger_time": "2026-12-17T16:13:11Z",
-      "production_run_id": 50097928266,
-      "production_status": "success"
+      "staging_trigger_time": null,
+      "staging_run_id": null,
+      "staging_status": "pending",
+      "production_trigger_time": null,
+      "production_run_id": null,
+      "production_status": "pending"
+    },
+    {
+      "workflow": "websites.aspose.org.yml",
+      "staging_trigger_time": null,
+      "staging_run_id": null,
+      "staging_status": "pending",
+      "production_trigger_time": null,
+      "production_run_id": null,
+      "production_status": "pending"
     }
   ],
   "production_only_workflows": [],
-  "completed_at": "2026-12-17T20:53:49.355846+00:00",
+  "completed_at": null,
   "failed_at": null,
   "error": null
 }
