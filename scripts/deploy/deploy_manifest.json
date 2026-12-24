@@ -4,7 +4,7 @@
   "previous_sha": "1e8c7f43574a0918d2565cfcae02e045eea42671",
   "detected_at": "2026-12-24T11:12:29.176948+00:00",
   "global_change": true,
-  "state": "staging",
+  "state": "failed",
   "staged_workflows": [
     {
       "workflow": "blog.aspose.org.yml",
@@ -18,8 +18,8 @@
     {
       "workflow": "docs.aspose.org.yml",
       "staging_trigger_time": "2026-12-24T11:12:52Z",
-      "staging_run_id": null,
-      "staging_status": "triggered",
+      "staging_run_id": 51572964559,
+      "staging_status": "failed",
       "production_trigger_time": null,
       "production_run_id": null,
       "production_status": "pending"
@@ -27,8 +27,8 @@
     {
       "workflow": "kb.aspose.org.yml",
       "staging_trigger_time": "2026-12-24T11:12:59Z",
-      "staging_run_id": null,
-      "staging_status": "triggered",
+      "staging_run_id": 51578603430,
+      "staging_status": "success",
       "production_trigger_time": null,
       "production_run_id": null,
       "production_status": "pending"
@@ -45,8 +45,8 @@
     {
       "workflow": "reference.aspose.org.yml",
       "staging_trigger_time": "2026-12-24T11:13:12Z",
-      "staging_run_id": null,
-      "staging_status": "triggered",
+      "staging_run_id": 51573020462,
+      "staging_status": "failed",
       "production_trigger_time": null,
       "production_run_id": null,
       "production_status": "pending"
@@ -72,6 +72,6 @@
   ],
   "production_only_workflows": [],
   "completed_at": null,
-  "failed_at": null,
-  "error": null
+  "failed_at": "2026-12-24T12:30:06.521644+00:00",
+  "error": "Staging failed: blog.aspose.org.yml"
 }
