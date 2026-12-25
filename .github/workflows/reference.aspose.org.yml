@@ -10,6 +10,9 @@ on:
 
 # Two concurrent dispatches would interleave uploads into the shared bucket
 # (last-writer-wins per key). Queue runs per environment instead.
+# Self-hosted branch: storage answers only from internal networks, so every job runs on one runner
+# (needs the VPN), one job at a time. Staging only. The workspace is kept between jobs so that static
+# files download once, and wiped by the cleanup job.
 concurrency:
   group: reference-aspose-org-${{ github.event.inputs.environment }}
   cancel-in-progress: false
@@ -17,15 +20,25 @@ concurrency:
 jobs:
   discover:
     name: "discover shards"
-    runs-on: ubuntu-latest
+    if: github.event.inputs.environment == 'staging'
+    runs-on: [self-hosted, Linux, gha-selfhosted-test]
     outputs:
       matrix: ${{ steps.gen.outputs.matrix }}
     steps:
+      - name: Reset sparse patterns left by the previous job
+        shell: bash
+        run: |
+          if [ -d .git ]; then
+            git config --unset core.sparseCheckoutCone || true
+            mkdir -p .git/info && printf 'configs\n' > .git/info/sparse-checkout
+          fi
+
       - name: Checkout site repo (sparse -- en content tree + configs)
         uses: actions/checkout@v4
         with:
           repository: Aspose/aspose.org
           token: ${{ secrets.REPO_TOKEN }}
+          persist-credentials: false
           fetch-depth: 1
           filter: blob:none
           sparse-checkout: |
@@ -71,31 +84,26 @@ jobs:
   deploy-content:
     name: "deploy / ${{ matrix.family }}-${{ matrix.platform }}"
     needs: discover
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+    runs-on: [self-hosted, Linux, gha-selfhosted-test]
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
     steps:
-      # The largest shards (e.g. pdf/net: 807 pages x 26 locales = ~21k rendered
-      # pages) push GH-hosted runners past their free disk headroom -- run 29393640546
-      # died with "No space left on device" (the runner's own diagnostic log couldn't
-      # be written) after 20m, even though rendered count was under the 33000-page
-      # size-guard budget. Content itself is tiny (4.5MB, no images); the disk is
-      # consumed by preinstalled toolchains this job never uses. Reclaim it up front.
-      - name: Free disk space (reclaim unused preinstalled toolchains)
+      - name: Reset sparse patterns left by the previous job
         shell: bash
         run: |
-          set -x
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/.ghcup || true
-          sudo docker image prune --all --force 2>/dev/null || true
-          df -h /
+          if [ -d .git ]; then
+            git config --unset core.sparseCheckoutCone || true
+            mkdir -p .git/info && printf 'configs\n' > .git/info/sparse-checkout
+          fi
 
       - name: Checkout site repo (sparse -- one shard + nav indexes)
         uses: actions/checkout@v4
         with:
           repository: Aspose/aspose.org
           token: ${{ secrets.REPO_TOKEN }}
+          persist-credentials: false
           fetch-depth: 1
           filter: blob:none
           sparse-checkout: |
@@ -112,12 +120,19 @@ jobs:
             content/reference.aspose.org/*/${{ matrix.family }}/${{ matrix.platform }}
           sparse-checkout-cone-mode: false
 
+      - name: Confirm no other shard's pages are checked out
+        shell: bash
+        run: |
+          extra=$(find content/reference.aspose.org -mindepth 4 -type f -name '*.md' ! -name '_index*.md' | awk -F/ -v f='${{ matrix.family }}' -v p='${{ matrix.platform }}' '!($4==f && $5==p)' | head -5)
+          if [ -n "$extra" ]; then echo "$extra"; echo '::error title=Stale checkout::pages outside this job are present'; exit 1; fi
+
       - name: Setup Hugo
         run: |
           wget -q https://github.com/gohugoio/hugo/releases/download/v0.154.5/hugo_extended_withdeploy_0.154.5_linux-amd64.tar.gz
           tar xf hugo_extended_withdeploy_0.154.5_linux-amd64.tar.gz
-          sudo mv hugo /usr/local/bin/hugo
-          hugo version
+          mkdir -p "$RUNNER_TEMP/bin" && mv hugo "$RUNNER_TEMP/bin/hugo"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/hugo" version
 
       - name: Determine Base URL
         shell: bash
@@ -251,14 +266,24 @@ jobs:
 
   deploy-shared:
     name: "deploy / shared (home + 404 + llms)"
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    if: github.event.inputs.environment == 'staging'
+    runs-on: [self-hosted, Linux, gha-selfhosted-test]
+    timeout-minutes: 180
     steps:
+      - name: Reset sparse patterns left by the previous job
+        shell: bash
+        run: |
+          if [ -d .git ]; then
+            git config --unset core.sparseCheckoutCone || true
+            mkdir -p .git/info && printf 'configs\n' > .git/info/sparse-checkout
+          fi
+
       - name: Checkout site repo (sparse)
         uses: actions/checkout@v4
         with:
           repository: Aspose/aspose.org
           token: ${{ secrets.REPO_TOKEN }}
+          persist-credentials: false
           fetch-depth: 1
           filter: blob:none
           sparse-checkout: |
@@ -277,12 +302,19 @@ jobs:
             content/reference.aspose.org/en/ai-agents.md
           sparse-checkout-cone-mode: false
 
+      - name: Confirm no other shard's pages are checked out
+        shell: bash
+        run: |
+          extra=$(find content/reference.aspose.org -mindepth 4 -type f -name '*.md' ! -name '_index*.md' | head -5)
+          if [ -n "$extra" ]; then echo "$extra"; echo '::error title=Stale checkout::pages outside this job are present'; exit 1; fi
+
       - name: Setup Hugo
         run: |
           wget -q https://github.com/gohugoio/hugo/releases/download/v0.154.5/hugo_extended_withdeploy_0.154.5_linux-amd64.tar.gz
           tar xf hugo_extended_withdeploy_0.154.5_linux-amd64.tar.gz
-          sudo mv hugo /usr/local/bin/hugo
-          hugo version
+          mkdir -p "$RUNNER_TEMP/bin" && mv hugo "$RUNNER_TEMP/bin/hugo"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/hugo" version
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -320,6 +352,7 @@ jobs:
         with:
           repository: Aspose/aspose.org
           token: ${{ secrets.REPO_TOKEN }}
+          persist-credentials: false
           path: llms-src
           fetch-depth: 1
           filter: blob:none
@@ -396,19 +429,28 @@ jobs:
 
   deploy-sitemap:
     name: "deploy / sitemap (full content, all locales)"
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    runs-on: [self-hosted, Linux, gha-selfhosted-test]
+    timeout-minutes: 180
     # Decoupled from content-shard success (RC2/RC5 fix): builds from SOURCE, needs only
     # ordering. if always() means a flaky shard can no longer skip the sitemap. Tradeoff
     # (accepted in plan): may briefly list a URL whose shard is mid-retry.
     needs: [discover, deploy-content, deploy-shared]
     if: ${{ always() && needs.discover.result == 'success' }}
     steps:
+      - name: Reset sparse patterns left by the previous job
+        shell: bash
+        run: |
+          if [ -d .git ]; then
+            git config --unset core.sparseCheckoutCone || true
+            mkdir -p .git/info && printf 'configs\n' > .git/info/sparse-checkout
+          fi
+
       - name: Checkout site repo (sparse -- ALL reference content)
         uses: actions/checkout@v4
         with:
           repository: Aspose/aspose.org
           token: ${{ secrets.REPO_TOKEN }}
+          persist-credentials: false
           # Full history: sitemap <lastmod> comes from per-file git commit dates
           # (enableGitInfo). kb's workflow does the same; commit dates are SHA-stable
           # so rerun determinism is preserved (verified locally: 2 builds byte-identical).
@@ -429,8 +471,9 @@ jobs:
         run: |
           wget -q https://github.com/gohugoio/hugo/releases/download/v0.154.5/hugo_extended_withdeploy_0.154.5_linux-amd64.tar.gz
           tar xf hugo_extended_withdeploy_0.154.5_linux-amd64.tar.gz
-          sudo mv hugo /usr/local/bin/hugo
-          hugo version
+          mkdir -p "$RUNNER_TEMP/bin" && mv hugo "$RUNNER_TEMP/bin/hugo"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/hugo" version
 
       - name: Determine Base URL
         shell: bash
@@ -517,7 +560,7 @@ jobs:
   purge-cdn:
     name: Purge CDN cache
     needs: [deploy-content, deploy-shared, deploy-sitemap]
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, gha-selfhosted-test]
     if: ${{ always() && needs.deploy-sitemap.result == 'success' }}
     steps:
       - name: Determine Base URL
@@ -533,12 +576,24 @@ jobs:
         id: cdn_purge
         continue-on-error: true
         shell: bash
+        env:
+          BUNNY_KEY: ${{ secrets.BUNNY_NET }}
         run: |
-          curl -iG \
-            -H "X-Api-Key: ${{ secrets.BUNNY_NET }}" \
+          printf 'X-Api-Key: %s\n' "$BUNNY_KEY" | curl -iG \
+            -H @- \
             --data-urlencode "url=${{ env.url }}/*" \
             "https://api.dynabic.com/bn/purge?async=true"
 
       - name: Warn on CDN purge failure
         if: steps.cdn_purge.outcome == 'failure'
         run: echo "::warning title=CDN purge failed::reference.aspose.org CDN cache purge failed"
+
+  cleanup:
+    name: wipe workspace
+    needs: [discover, deploy-content, deploy-shared, deploy-sitemap, purge-cdn]
+    if: ${{ always() && github.event.inputs.environment == 'staging' }}
+    runs-on: [self-hosted, Linux, gha-selfhosted-test]
+    steps:
+      - name: Wipe workspace on the self-hosted host
+        shell: bash
+        run: find "${GITHUB_WORKSPACE:?}" -mindepth 1 -delete
