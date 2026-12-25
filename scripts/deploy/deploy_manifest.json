@@ -18,8 +18,8 @@
     {
       "workflow": "docs.aspose.org.yml",
       "staging_trigger_time": "2026-12-25T11:22:13Z",
-      "staging_run_id": null,
-      "staging_status": "triggered",
+      "staging_run_id": 51777156329,
+      "staging_status": "failed",
       "production_trigger_time": null,
       "production_run_id": null,
       "production_status": "pending"
@@ -27,8 +27,8 @@
     {
       "workflow": "kb.aspose.org.yml",
       "staging_trigger_time": "2026-12-25T11:22:20Z",
-      "staging_run_id": null,
-      "staging_status": "triggered",
+      "staging_run_id": 51777170397,
+      "staging_status": "failed",
       "production_trigger_time": null,
       "production_run_id": null,
       "production_status": "pending"
