@@ -11,7 +11,7 @@ on:
 # Two concurrent dispatches would interleave uploads into the shared bucket
 # (last-writer-wins per key). Queue runs per environment instead.
 # Self-hosted branch: storage answers only from internal networks, so every job runs on one runner
-# (needs the VPN), one job at a time. Staging only. The workspace is kept between jobs so that static
+# (needs the VPN), one job at a time. A production dispatch publishes the live site. The workspace is kept between jobs so that static
 # files download once, and wiped by the cleanup job.
 concurrency:
   group: reference-aspose-org-${{ github.event.inputs.environment }}
@@ -20,7 +20,7 @@ concurrency:
 jobs:
   discover:
     name: "discover shards"
-    if: github.event.inputs.environment == 'staging'
+    if: contains(fromJSON('["staging", "production"]'), github.event.inputs.environment)
     runs-on: [self-hosted, Linux, gha-selfhosted-test]
     outputs:
       matrix: ${{ steps.gen.outputs.matrix }}
@@ -266,7 +266,7 @@ jobs:
 
   deploy-shared:
     name: "deploy / shared (home + 404 + llms)"
-    if: github.event.inputs.environment == 'staging'
+    if: contains(fromJSON('["staging", "production"]'), github.event.inputs.environment)
     runs-on: [self-hosted, Linux, gha-selfhosted-test]
     timeout-minutes: 180
     steps:
@@ -591,7 +591,7 @@ jobs:
   cleanup:
     name: wipe workspace
     needs: [discover, deploy-content, deploy-shared, deploy-sitemap, purge-cdn]
-    if: ${{ always() && github.event.inputs.environment == 'staging' }}
+    if: ${{ always() && contains(fromJSON('["staging", "production"]'), github.event.inputs.environment) }}
     runs-on: [self-hosted, Linux, gha-selfhosted-test]
     steps:
       - name: Wipe workspace on the self-hosted host

@@ -15,8 +15,8 @@ concurrency:
 jobs:
   deploy:
     # Self-hosted branch: storage answers only from internal networks, so the runner needs the VPN.
-    # Staging only; production is left to the branch that goes to main.
-    if: github.event.inputs.environment == 'staging'
+    # Both environments run here. A production dispatch publishes the live site.
+    if: contains(fromJSON('["staging", "production"]'), github.event.inputs.environment)
     runs-on: [self-hosted, Linux, gha-selfhosted-test]
     steps:
       - name: Checkout site repo
