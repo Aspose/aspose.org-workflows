@@ -14,7 +14,10 @@ concurrency:
 
 jobs:
   deploy:
-    runs-on: ubuntu-latest
+    # Self-hosted branch: storage answers only from internal networks, so the runner needs the VPN.
+    # Staging only; production is left to the branch that goes to main.
+    if: github.event.inputs.environment == 'staging'
+    runs-on: [self-hosted, Linux, gha-selfhosted-test]
     steps:
       - name: Checkout site repo
         uses: actions/checkout@v4
@@ -41,8 +44,9 @@ jobs:
         run: |
           wget -q https://github.com/gohugoio/hugo/releases/download/v0.154.5/hugo_extended_withdeploy_0.154.5_linux-amd64.tar.gz
           tar xf hugo_extended_withdeploy_0.154.5_linux-amd64.tar.gz
-          sudo mv hugo /usr/local/bin/hugo
-          hugo version
+          mkdir -p "$RUNNER_TEMP/bin" && mv hugo "$RUNNER_TEMP/bin/hugo"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/hugo" version
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -122,9 +126,16 @@ jobs:
         id: cdn_purge
         continue-on-error: true
         shell: bash
+        env:
+          BUNNY_KEY: ${{ secrets.BUNNY_NET }}
         run: |
-          curl -iG -H "X-Api-Key: ${{ secrets.BUNNY_NET }}" --data-urlencode "url=${{ env.url }}/*" "https://api.dynabic.com/bn/purge?async=true"
+          printf 'X-Api-Key: %s\n' "$BUNNY_KEY" | curl -iG -H @- --data-urlencode "url=${{ env.url }}/*" "https://api.dynabic.com/bn/purge?async=true"
 
       - name: Warn on CDN purge failure
         if: steps.cdn_purge.outcome == 'failure'
         run: echo "::warning title=CDN purge failed::blog.aspose.org CDN cache purge failed — stale content may be served until TTL expires."
+
+      - name: Wipe workspace on the self-hosted host
+        if: always()
+        shell: bash
+        run: find "${GITHUB_WORKSPACE:?}" -mindepth 1 -delete
