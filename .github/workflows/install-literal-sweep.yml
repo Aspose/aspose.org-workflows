@@ -84,6 +84,9 @@ jobs:
           report_md=$(grep '^report_md=' /tmp/sweep-stdout.txt | cut -d= -f2-)
           echo "report_json=$report_json" >> "$GITHUB_OUTPUT"
           echo "report_md=$report_md" >> "$GITHUB_OUTPUT"
+          # Exit 1 means "findings" or "crashed"; the sweep prints this line only after
+          # every output, findings.json included, has been written.
+          if grep -q '^sweep_complete=1' /tmp/sweep-stdout.txt; then echo "complete=1" >> "$GITHUB_OUTPUT"; fi
 
       - name: Check content-healing staleness (advisory, never fails the run)
         if: always()
@@ -91,7 +94,8 @@ jobs:
           PYTHONPATH=scripts/pipeline python scripts/ci/checks/check_package_content_healing_staleness.py || true
 
       - name: Sync tracked issues (dedup by family/platform/defect_class) (on the private Aspose/aspose.org repo, its own default)
-        if: always() && hashFiles('/tmp/findings.json') != ''
+        # hashFiles() only sees the workspace, so it was always empty for /tmp and this never ran.
+        if: always() && steps.sweep.outputs.complete == '1'
         env:
           GH_TOKEN: ${{ secrets.REPO_TOKEN || secrets.GH_TOKEN }}
         run: |
@@ -117,6 +121,10 @@ jobs:
           add-paths: |
             ${{ steps.sweep.outputs.report_json }}
             ${{ steps.sweep.outputs.report_md }}
+
+      - name: Fail if the sweep did not complete
+        if: always() && steps.sweep.outputs.complete != '1'
+        run: exit 1
 
       - name: Open or update a tracking issue if this run itself failed (on this repo, matching SEO-template convention)
         if: failure()
