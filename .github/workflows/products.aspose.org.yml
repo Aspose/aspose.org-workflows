@@ -22,6 +22,20 @@ jobs:
           repository: Aspose/aspose.org
           token: ${{ secrets.REPO_TOKEN }}
           fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+          # Only what this site reads. If a template or script starts reading a new folder,
+          # add it here: a missing folder can drop content without failing the build.
+          sparse-checkout: |
+            configs
+            layouts
+            static
+            assets
+            data
+            content/products.aspose.org
+            themes/products
+            scripts/generator
+            scripts/pipeline/core
 
       - name: Setup Hugo
         run: |
