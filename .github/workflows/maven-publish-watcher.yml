@@ -75,12 +75,19 @@ jobs:
 
       - name: Check for newly-published or version-updated Java-FOSS packages
         id: watch
+        env:
+          # The stuck-release check reads GitHub Releases; unauthenticated calls get rate-limited.
+          GH_TOKEN: ${{ secrets.REPO_TOKEN || secrets.GH_TOKEN }}
         run: |
-          PYTHONPATH=scripts/pipeline python -m commands.ops.publish_watcher \
+          set -o pipefail
+          # watch_complete is printed only when main() returns: exit 1 alone means
+          # either "findings" or "crashed".
+          PYTHONPATH=scripts/pipeline python -c 'import sys; from commands.ops import publish_watcher as w; rc = w.main(sys.argv[1:]); print("watch_complete=1"); sys.exit(rc)' \
             --auto-apply \
             --issue-body-out /tmp/issue-body.md \
             --version-issue-body-out /tmp/version-issue-body.md \
-            --stuck-release-issue-body-out /tmp/stuck-release-issue-body.md
+            --stuck-release-issue-body-out /tmp/stuck-release-issue-body.md \
+            | tee "$RUNNER_TEMP/watch.log"
         continue-on-error: true
 
       - name: Open a PR with the auto-applied registry changes (instead of committing directly)
@@ -104,13 +111,14 @@ jobs:
           add-paths: data/package_registry.json
 
       - name: Create issue on new publish detected (on the private Aspose/aspose.org repo)
-        if: steps.watch.outcome == 'failure' && hashFiles('/tmp/issue-body.md') != ''
+        if: always() && steps.watch.outcome == 'failure'
         uses: actions/github-script@v7
         with:
           github-token: ${{ secrets.REPO_TOKEN || secrets.GH_TOKEN }}
           script: |
             const fs = require('fs');
             const today = new Date().toISOString().slice(0, 10);
+            if (!fs.existsSync('/tmp/issue-body.md')) return;
             const body = fs.readFileSync('/tmp/issue-body.md', 'utf8');
             await github.rest.issues.create({
               owner: 'Aspose',
@@ -121,13 +129,14 @@ jobs:
             });
 
       - name: Create issue on newer version detected (steady-state) (on the private Aspose/aspose.org repo)
-        if: steps.watch.outcome == 'failure' && hashFiles('/tmp/version-issue-body.md') != ''
+        if: always() && steps.watch.outcome == 'failure'
         uses: actions/github-script@v7
         with:
           github-token: ${{ secrets.REPO_TOKEN || secrets.GH_TOKEN }}
           script: |
             const fs = require('fs');
             const today = new Date().toISOString().slice(0, 10);
+            if (!fs.existsSync('/tmp/version-issue-body.md')) return;
             const body = fs.readFileSync('/tmp/version-issue-body.md', 'utf8');
             await github.rest.issues.create({
               owner: 'Aspose',
@@ -138,13 +147,14 @@ jobs:
             });
 
       - name: Create issue on a stuck release detected (on the private Aspose/aspose.org repo)
-        if: steps.watch.outcome == 'failure' && hashFiles('/tmp/stuck-release-issue-body.md') != ''
+        if: always() && steps.watch.outcome == 'failure'
         uses: actions/github-script@v7
         with:
           github-token: ${{ secrets.REPO_TOKEN || secrets.GH_TOKEN }}
           script: |
             const fs = require('fs');
             const today = new Date().toISOString().slice(0, 10);
+            if (!fs.existsSync('/tmp/stuck-release-issue-body.md')) return;
             const body = fs.readFileSync('/tmp/stuck-release-issue-body.md', 'utf8');
             await github.rest.issues.create({
               owner: 'Aspose',
@@ -153,6 +163,15 @@ jobs:
               body: body + `\n\nTriggered by: [workflow run](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}) (Aspose/aspose.org-workflows, migrated public execution -- MT069 PHB-06).`,
               labels: ['maven-publish-watcher', 'stuck-publish'],
             });
+
+      - name: Fail if the watcher did not complete
+        if: always() && steps.watch.outcome == 'failure'
+        run: |
+          # A completed run with findings stays green: the steps above file them.
+          if ! grep -qx 'watch_complete=1' "$RUNNER_TEMP/watch.log" || grep -q 'validation FAILED' "$RUNNER_TEMP/watch.log"; then
+            echo "::error::The watcher crashed or rejected its own registry write; see the watch step log."
+            exit 1
+          fi
 
       - name: Open or update a tracking issue if this run itself failed (on this repo, matching SEO-template convention)
         if: failure()
