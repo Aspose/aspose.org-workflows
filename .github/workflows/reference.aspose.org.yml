@@ -88,6 +88,8 @@ jobs:
     timeout-minutes: 180
     strategy:
       fail-fast: false
+      # One runner: queue shards one at a time. GitHub cancels a job that waits more than 24 hours.
+      max-parallel: 1
       matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
     steps:
       - name: Reset sparse patterns left by the previous job
