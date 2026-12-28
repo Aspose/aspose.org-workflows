@@ -922,7 +922,7 @@ jobs:
         run: |
           set -euo pipefail
           cp configs/reference.aspose.org.toml "$RUNNER_TEMP/job.toml"
-          printf '\n[[segments.target.includes]]\n  path = "{/%s,/%s/**}"\n' "$SHARD" "$SHARD" >> "$RUNNER_TEMP/job.toml"
+          printf '\n[[segments.target.includes]]\n  path = "{/%s,/%s,/%s/**}"\n' "${SHARD%/*}" "$SHARD" "$SHARD" >> "$RUNNER_TEMP/job.toml"
           hugo config --config "$RUNNER_TEMP/job.toml" --format json \
             | jq -e '.segments.target.includes[0].path' >/dev/null \
             || { echo "::error::segments.target missing after synthesis"; exit 1; }

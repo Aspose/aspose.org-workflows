@@ -199,6 +199,8 @@ def shard_prepare(run: Run) -> None:
         if (public / key).is_file():
             (run.state / "family" / key).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(public / key, run.state / "family" / key)
+    if not (run.state / "family" / page_key("en", family)).is_file():
+        raise Stop("the build has no family page for this shard")
     run.keep("listing-shard.json", run.store.listing())
     write = scope(run, "shard")
     if page_key("en", run.shard) not in write:

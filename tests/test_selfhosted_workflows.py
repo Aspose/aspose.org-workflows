@@ -85,6 +85,11 @@ class SelfHostedWorkflows(unittest.TestCase):
         for segment, uses in (("shared", 3), ("sitemap", 5), ("target", 2)):
             self.assertEqual(own.count(f'--renderSegments "{segment}"'), uses, segment)
 
+    def test_the_shard_build_renders_the_family_page_like_the_full_run(self):
+        own = read("selfhosted-reference.aspose.org.yml")
+        self.assertIn('path = "{/%s,/%s/%s,/%s/%s/**}"', own.split(ONE_SHARD)[0])
+        self.assertIn('path = "{/%s,/%s,/%s/**}"\\n\' "${SHARD%/*}" "$SHARD" "$SHARD"', own.split(ONE_SHARD)[1])
+
     def test_full_run_jobs_are_off_for_a_shard(self):
         own = full_run(read("selfhosted-reference.aspose.org.yml"))
         guard = ("&& !github.event.inputs.shard && !github.event.inputs.rollback_to && "
