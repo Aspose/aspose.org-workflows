@@ -90,5 +90,15 @@ class SelfHostedWorkflows(unittest.TestCase):
         self.assertNotIn("Self-hosted", read("deploy-status-checker.yml"))
 
 
+
+class SiteCheckoutTests(unittest.TestCase):
+    def test_no_self_hosted_workflow_downloads_the_site_repository_itself(self):
+        for path in WORKFLOWS.glob("selfhosted-*.aspose.org.yml"):
+            text = path.read_text(encoding="utf-8")
+            with self.subTest(path.name):
+                self.assertNotRegex(text, r"(?m)^\s+repository: Aspose/aspose\.org$")
+                self.assertIn("./_wf/.github/actions/site-checkout", text)
+
+
 if __name__ == "__main__":
     unittest.main()
