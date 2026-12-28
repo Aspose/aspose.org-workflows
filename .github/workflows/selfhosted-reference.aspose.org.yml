@@ -628,24 +628,13 @@ jobs:
       AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
       BUNNY_KEY: ${{ secrets.BUNNY_NET }}
     steps:
-      - name: Use the kept copy of the site repository
+      - name: Reset sparse patterns left by the previous job
         shell: bash
-        # Downloaded files stay in $HOME when the workspace is wiped, so a run only fetches what changed.
         run: |
-          keep="$HOME/reference-shard-cache/site"
-          if ! git --git-dir="$keep/.git" rev-parse -q --verify HEAD >/dev/null 2>&1; then
-            rm -rf "$keep"
-            git init -q "$keep"
-            git -C "$keep" remote add origin https://github.com/Aspose/aspose.org
-            git -C "$keep" -c user.name=runner -c user.email=runner@localhost commit -q --allow-empty -m start
+          if [ -d .git ]; then
+            git config --unset core.sparseCheckoutCone || true
+            mkdir -p .git/info && printf 'configs\n' > .git/info/sparse-checkout
           fi
-          find "$keep/.git" -name '*.lock' -delete
-          rm -f "$keep/.git/index"
-          git --git-dir="$keep/.git" config core.sparseCheckout true
-          git --git-dir="$keep/.git" config core.sparseCheckoutCone false
-          mkdir -p "$keep/.git/info" && printf 'configs\n' > "$keep/.git/info/sparse-checkout"
-          rm -rf .git
-          ln -s "$keep/.git" .git
 
       - name: Checkout site repo (sparse)
         uses: actions/checkout@v4
@@ -704,24 +693,13 @@ jobs:
       AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
       BUNNY_KEY: ${{ secrets.BUNNY_NET }}
     steps:
-      - name: Use the kept copy of the site repository
+      - name: Reset sparse patterns left by the previous job
         shell: bash
-        # Downloaded files stay in $HOME when the workspace is wiped, so a run only fetches what changed.
         run: |
-          keep="$HOME/reference-shard-cache/site"
-          if ! git --git-dir="$keep/.git" rev-parse -q --verify HEAD >/dev/null 2>&1; then
-            rm -rf "$keep"
-            git init -q "$keep"
-            git -C "$keep" remote add origin https://github.com/Aspose/aspose.org
-            git -C "$keep" -c user.name=runner -c user.email=runner@localhost commit -q --allow-empty -m start
+          if [ -d .git ]; then
+            git config --unset core.sparseCheckoutCone || true
+            mkdir -p .git/info && printf 'configs\n' > .git/info/sparse-checkout
           fi
-          find "$keep/.git" -name '*.lock' -delete
-          rm -f "$keep/.git/index"
-          git --git-dir="$keep/.git" config core.sparseCheckout true
-          git --git-dir="$keep/.git" config core.sparseCheckoutCone false
-          mkdir -p "$keep/.git/info" && printf 'configs\n' > "$keep/.git/info/sparse-checkout"
-          rm -rf .git
-          ln -s "$keep/.git" .git
 
       - name: Split the shard name
         id: names
@@ -825,26 +803,6 @@ jobs:
             echo "::error title=Aggregate leak::shard job emitted sitemap files"; exit 1
           fi
 
-      - name: Use the kept copy of the site repository (LLM tree)
-        shell: bash
-        # Downloaded files stay in $HOME when the workspace is wiped, so a run only fetches what changed.
-        run: |
-          keep="$HOME/reference-shard-cache/llms"
-          if ! git --git-dir="$keep/.git" rev-parse -q --verify HEAD >/dev/null 2>&1; then
-            rm -rf "$keep"
-            git init -q "$keep"
-            git -C "$keep" remote add origin https://github.com/Aspose/aspose.org
-            git -C "$keep" -c user.name=runner -c user.email=runner@localhost commit -q --allow-empty -m start
-          fi
-          find "$keep/.git" -name '*.lock' -delete
-          rm -f "$keep/.git/index"
-          git --git-dir="$keep/.git" config core.sparseCheckout true
-          git --git-dir="$keep/.git" config core.sparseCheckoutCone false
-          mkdir -p "$keep/.git/info" && printf 'configs\n' > "$keep/.git/info/sparse-checkout"
-          mkdir -p llms-src
-          rm -rf llms-src/.git
-          ln -s "$keep/.git" llms-src/.git
-
       - name: Checkout English reference content for the LLM files (separate tree)
         uses: actions/checkout@v4
         with:
@@ -931,24 +889,13 @@ jobs:
       AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
       BUNNY_KEY: ${{ secrets.BUNNY_NET }}
     steps:
-      - name: Use the kept copy of the site repository
+      - name: Reset sparse patterns left by the previous job
         shell: bash
-        # Downloaded files stay in $HOME when the workspace is wiped, so a run only fetches what changed.
         run: |
-          keep="$HOME/reference-shard-cache/site"
-          if ! git --git-dir="$keep/.git" rev-parse -q --verify HEAD >/dev/null 2>&1; then
-            rm -rf "$keep"
-            git init -q "$keep"
-            git -C "$keep" remote add origin https://github.com/Aspose/aspose.org
-            git -C "$keep" -c user.name=runner -c user.email=runner@localhost commit -q --allow-empty -m start
+          if [ -d .git ]; then
+            git config --unset core.sparseCheckoutCone || true
+            mkdir -p .git/info && printf 'configs\n' > .git/info/sparse-checkout
           fi
-          find "$keep/.git" -name '*.lock' -delete
-          rm -f "$keep/.git/index"
-          git --git-dir="$keep/.git" config core.sparseCheckout true
-          git --git-dir="$keep/.git" config core.sparseCheckoutCone false
-          mkdir -p "$keep/.git/info" && printf 'configs\n' > "$keep/.git/info/sparse-checkout"
-          rm -rf .git
-          ln -s "$keep/.git" .git
 
       - name: Checkout site repo (sparse)
         uses: actions/checkout@v4
@@ -1037,24 +984,13 @@ jobs:
       AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
       BUNNY_KEY: ${{ secrets.BUNNY_NET }}
     steps:
-      - name: Use the kept copy of the site repository
+      - name: Reset sparse patterns left by the previous job
         shell: bash
-        # Downloaded files stay in $HOME when the workspace is wiped, so a run only fetches what changed.
         run: |
-          keep="$HOME/reference-shard-cache/site"
-          if ! git --git-dir="$keep/.git" rev-parse -q --verify HEAD >/dev/null 2>&1; then
-            rm -rf "$keep"
-            git init -q "$keep"
-            git -C "$keep" remote add origin https://github.com/Aspose/aspose.org
-            git -C "$keep" -c user.name=runner -c user.email=runner@localhost commit -q --allow-empty -m start
+          if [ -d .git ]; then
+            git config --unset core.sparseCheckoutCone || true
+            mkdir -p .git/info && printf 'configs\n' > .git/info/sparse-checkout
           fi
-          find "$keep/.git" -name '*.lock' -delete
-          rm -f "$keep/.git/index"
-          git --git-dir="$keep/.git" config core.sparseCheckout true
-          git --git-dir="$keep/.git" config core.sparseCheckoutCone false
-          mkdir -p "$keep/.git/info" && printf 'configs\n' > "$keep/.git/info/sparse-checkout"
-          rm -rf .git
-          ln -s "$keep/.git" .git
 
       - name: Checkout site repo (sparse)
         uses: actions/checkout@v4
@@ -1136,24 +1072,13 @@ jobs:
       AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
       BUNNY_KEY: ${{ secrets.BUNNY_NET }}
     steps:
-      - name: Use the kept copy of the site repository
+      - name: Reset sparse patterns left by the previous job
         shell: bash
-        # Downloaded files stay in $HOME when the workspace is wiped, so a run only fetches what changed.
         run: |
-          keep="$HOME/reference-shard-cache/site"
-          if ! git --git-dir="$keep/.git" rev-parse -q --verify HEAD >/dev/null 2>&1; then
-            rm -rf "$keep"
-            git init -q "$keep"
-            git -C "$keep" remote add origin https://github.com/Aspose/aspose.org
-            git -C "$keep" -c user.name=runner -c user.email=runner@localhost commit -q --allow-empty -m start
+          if [ -d .git ]; then
+            git config --unset core.sparseCheckoutCone || true
+            mkdir -p .git/info && printf 'configs\n' > .git/info/sparse-checkout
           fi
-          find "$keep/.git" -name '*.lock' -delete
-          rm -f "$keep/.git/index"
-          git --git-dir="$keep/.git" config core.sparseCheckout true
-          git --git-dir="$keep/.git" config core.sparseCheckoutCone false
-          mkdir -p "$keep/.git/info" && printf 'configs\n' > "$keep/.git/info/sparse-checkout"
-          rm -rf .git
-          ln -s "$keep/.git" .git
 
       - name: Checkout site repo (sparse)
         uses: actions/checkout@v4
@@ -1183,26 +1108,6 @@ jobs:
 
       - name: Install dependencies
         run: pip install boto3 pyyaml
-
-      - name: Use the kept copy of the site repository (LLM tree)
-        shell: bash
-        # Downloaded files stay in $HOME when the workspace is wiped, so a run only fetches what changed.
-        run: |
-          keep="$HOME/reference-shard-cache/llms"
-          if ! git --git-dir="$keep/.git" rev-parse -q --verify HEAD >/dev/null 2>&1; then
-            rm -rf "$keep"
-            git init -q "$keep"
-            git -C "$keep" remote add origin https://github.com/Aspose/aspose.org
-            git -C "$keep" -c user.name=runner -c user.email=runner@localhost commit -q --allow-empty -m start
-          fi
-          find "$keep/.git" -name '*.lock' -delete
-          rm -f "$keep/.git/index"
-          git --git-dir="$keep/.git" config core.sparseCheckout true
-          git --git-dir="$keep/.git" config core.sparseCheckoutCone false
-          mkdir -p "$keep/.git/info" && printf 'configs\n' > "$keep/.git/info/sparse-checkout"
-          mkdir -p llms-src
-          rm -rf llms-src/.git
-          ln -s "$keep/.git" llms-src/.git
 
       - name: Checkout English reference content for the LLM files (separate tree)
         uses: actions/checkout@v4
@@ -1266,24 +1171,13 @@ jobs:
       AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
       BUNNY_KEY: ${{ secrets.BUNNY_NET }}
     steps:
-      - name: Use the kept copy of the site repository
+      - name: Reset sparse patterns left by the previous job
         shell: bash
-        # Downloaded files stay in $HOME when the workspace is wiped, so a run only fetches what changed.
         run: |
-          keep="$HOME/reference-shard-cache/site"
-          if ! git --git-dir="$keep/.git" rev-parse -q --verify HEAD >/dev/null 2>&1; then
-            rm -rf "$keep"
-            git init -q "$keep"
-            git -C "$keep" remote add origin https://github.com/Aspose/aspose.org
-            git -C "$keep" -c user.name=runner -c user.email=runner@localhost commit -q --allow-empty -m start
+          if [ -d .git ]; then
+            git config --unset core.sparseCheckoutCone || true
+            mkdir -p .git/info && printf 'configs\n' > .git/info/sparse-checkout
           fi
-          find "$keep/.git" -name '*.lock' -delete
-          rm -f "$keep/.git/index"
-          git --git-dir="$keep/.git" config core.sparseCheckout true
-          git --git-dir="$keep/.git" config core.sparseCheckoutCone false
-          mkdir -p "$keep/.git/info" && printf 'configs\n' > "$keep/.git/info/sparse-checkout"
-          rm -rf .git
-          ln -s "$keep/.git" .git
 
       - name: Checkout site repo (sparse)
         uses: actions/checkout@v4
@@ -1335,24 +1229,13 @@ jobs:
       AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
       BUNNY_KEY: ${{ secrets.BUNNY_NET }}
     steps:
-      - name: Use the kept copy of the site repository
+      - name: Reset sparse patterns left by the previous job
         shell: bash
-        # Downloaded files stay in $HOME when the workspace is wiped, so a run only fetches what changed.
         run: |
-          keep="$HOME/reference-shard-cache/site"
-          if ! git --git-dir="$keep/.git" rev-parse -q --verify HEAD >/dev/null 2>&1; then
-            rm -rf "$keep"
-            git init -q "$keep"
-            git -C "$keep" remote add origin https://github.com/Aspose/aspose.org
-            git -C "$keep" -c user.name=runner -c user.email=runner@localhost commit -q --allow-empty -m start
+          if [ -d .git ]; then
+            git config --unset core.sparseCheckoutCone || true
+            mkdir -p .git/info && printf 'configs\n' > .git/info/sparse-checkout
           fi
-          find "$keep/.git" -name '*.lock' -delete
-          rm -f "$keep/.git/index"
-          git --git-dir="$keep/.git" config core.sparseCheckout true
-          git --git-dir="$keep/.git" config core.sparseCheckoutCone false
-          mkdir -p "$keep/.git/info" && printf 'configs\n' > "$keep/.git/info/sparse-checkout"
-          rm -rf .git
-          ln -s "$keep/.git" .git
 
       - name: Checkout site repo (sparse)
         uses: actions/checkout@v4

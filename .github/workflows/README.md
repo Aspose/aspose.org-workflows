@@ -43,7 +43,6 @@ gh workflow run selfhosted-reference.aspose.org.yml -f environment=staging -f sh
 gh workflow run selfhosted-reference.aspose.org.yml -f environment=staging -f restore_run=<run id>              # put the saved files back
 ```
 
-- Shard jobs keep their copy of `Aspose/aspose.org` in `~/reference-shard-cache/` on the runner, so only the first run downloads everything. It takes disk space and is safe to delete between runs.
 - Run state stays on the runner, in `~/reference-shard-state/<environment>/<run id>/`, for 30 days: `candidates/` (new files and LLM diffs, to read after a dry run) and `snapshot-*/` (what `restore_run` puts back).
 - `restore_run` restores home, 404, ai-agents, family pages, sitemaps and LLM files. It does not roll back shard pages.
 - A later full run rebuilds the sitemaps and LLM files from the whole repository, unpublished platforms included.

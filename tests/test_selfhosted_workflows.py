@@ -13,8 +13,6 @@ import re
 import unittest
 from pathlib import Path
 
-import yaml
-
 WORKFLOWS = Path(__file__).resolve().parent.parent / ".github" / "workflows"
 SITES = ["blog", "docs", "kb", "products", "reference", "releases", "websites"]
 
@@ -94,20 +92,3 @@ class SelfHostedWorkflows(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-def test_shard_jobs_link_the_kept_repository_before_each_site_checkout():
-    jobs = yaml.safe_load(read("selfhosted-reference.aspose.org.yml"))["jobs"]
-    checked = 0
-    for name, job in jobs.items():
-        if not (name.startswith("one-") or name in ("resolve", "restore")):
-            continue
-        linked = set()
-        for step in job["steps"]:
-            if step.get("name", "").startswith("Use the kept copy"):
-                linked.add("llms-src" if "(LLM tree)" in step["name"] else ".")
-            elif step.get("with", {}).get("repository") == "Aspose/aspose.org":
-                assert step["with"].get("path", ".") in linked, f"{name}: {step['name']}"
-                checked += 1
-    assert checked >= 7
-
