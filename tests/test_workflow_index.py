@@ -28,11 +28,19 @@ class WorkflowIndex(unittest.TestCase):
         for path in sorted(WORKFLOWS.glob("*.yml")):
             name, site = display_name(path), path.stem
             if re.fullmatch(r"[a-z]+\.aspose\.org", site):
-                self.assertEqual(name, site, path.name)  # tools start these by name
+                self.assertEqual(name, "GitHub-hosted / " + site, path.name)
             elif re.fullmatch(r"selfhosted-[a-z]+\.aspose\.org", site):
                 self.assertEqual(name, "Self-hosted / " + site[len("selfhosted-"):], path.name)
             else:
                 self.assertTrue(name.startswith(GROUPS), f"{path.name}: {name}")
+
+    def test_status_checker_watches_the_hosted_deploys_by_name(self):
+        # workflow_run matches display names, so a rename alone silently stops promotion.
+        checker = (WORKFLOWS / "deploy-status-checker.yml").read_text(encoding="utf-8")
+        watched = re.findall(r'^      - "(.+)"\s*$', checker, re.M)
+        hosted = [display_name(p) for p in WORKFLOWS.glob("*.aspose.org.yml")
+                  if not p.name.startswith(("selfhosted-", "www."))]
+        self.assertEqual(sorted(watched), sorted(hosted))
 
     def test_names_are_unique(self):
         names = [display_name(p) for p in WORKFLOWS.glob("*.yml")]

@@ -1,6 +1,6 @@
 # Workflow index
 
-To find a workflow, search this page for a word, a file name or a group. Workflow names start with their group, so the Actions sidebar lists each group together. The site deploys are the exception: they keep their site name because other tools start them by it.
+To find a workflow, search this page for a word, a file name or a group. Workflow names start with their group, so the Actions sidebar lists each group together. Start a site deploy by file name, for example `gh workflow run blog.aspose.org.yml`; the bare site name no longer resolves.
 
 Times are UTC. Run `gh` commands from a clone of this repository, or add `-R Aspose/aspose.org-workflows`.
 
@@ -10,14 +10,14 @@ The automated pipeline uses these. `production` publishes the live site.
 
 | Workflow | File | What it does | Runs | Start by hand |
 |---|---|---|---|---|
-| [blog.aspose.org](https://github.com/Aspose/aspose.org-workflows/actions/workflows/blog.aspose.org.yml) | `blog.aspose.org.yml` | Build and deploy blog.aspose.org | Manual, pipeline | `gh workflow run blog.aspose.org.yml -f environment=staging` |
-| [docs.aspose.org](https://github.com/Aspose/aspose.org-workflows/actions/workflows/docs.aspose.org.yml) | `docs.aspose.org.yml` | Build and deploy docs.aspose.org | Manual, pipeline | `gh workflow run docs.aspose.org.yml -f environment=staging` |
-| [kb.aspose.org](https://github.com/Aspose/aspose.org-workflows/actions/workflows/kb.aspose.org.yml) | `kb.aspose.org.yml` | Build and deploy kb.aspose.org | Manual, pipeline | `gh workflow run kb.aspose.org.yml -f environment=staging` |
-| [products.aspose.org](https://github.com/Aspose/aspose.org-workflows/actions/workflows/products.aspose.org.yml) | `products.aspose.org.yml` | Build and deploy products.aspose.org | Manual, pipeline | `gh workflow run products.aspose.org.yml -f environment=staging` |
-| [reference.aspose.org](https://github.com/Aspose/aspose.org-workflows/actions/workflows/reference.aspose.org.yml) | `reference.aspose.org.yml` | Build and deploy reference.aspose.org | Manual, pipeline | `gh workflow run reference.aspose.org.yml -f environment=staging` |
-| [releases.aspose.org](https://github.com/Aspose/aspose.org-workflows/actions/workflows/releases.aspose.org.yml) | `releases.aspose.org.yml` | Build and deploy releases.aspose.org | Manual, pipeline | `gh workflow run releases.aspose.org.yml -f environment=staging` |
-| [websites.aspose.org](https://github.com/Aspose/aspose.org-workflows/actions/workflows/websites.aspose.org.yml) | `websites.aspose.org.yml` | Build and deploy websites.aspose.org | Manual, pipeline | `gh workflow run websites.aspose.org.yml -f environment=staging` |
-| [www.aspose.org](https://github.com/Aspose/aspose.org-workflows/actions/workflows/www.aspose.org.yml) | `www.aspose.org.yml` | Build and deploy www.aspose.org. Disabled in GitHub | Manual | `gh workflow run www.aspose.org.yml -f environment=staging` |
+| [GitHub-hosted / blog.aspose.org](https://github.com/Aspose/aspose.org-workflows/actions/workflows/blog.aspose.org.yml) | `blog.aspose.org.yml` | Build and deploy blog.aspose.org | Manual, pipeline | `gh workflow run blog.aspose.org.yml -f environment=staging` |
+| [GitHub-hosted / docs.aspose.org](https://github.com/Aspose/aspose.org-workflows/actions/workflows/docs.aspose.org.yml) | `docs.aspose.org.yml` | Build and deploy docs.aspose.org | Manual, pipeline | `gh workflow run docs.aspose.org.yml -f environment=staging` |
+| [GitHub-hosted / kb.aspose.org](https://github.com/Aspose/aspose.org-workflows/actions/workflows/kb.aspose.org.yml) | `kb.aspose.org.yml` | Build and deploy kb.aspose.org | Manual, pipeline | `gh workflow run kb.aspose.org.yml -f environment=staging` |
+| [GitHub-hosted / products.aspose.org](https://github.com/Aspose/aspose.org-workflows/actions/workflows/products.aspose.org.yml) | `products.aspose.org.yml` | Build and deploy products.aspose.org | Manual, pipeline | `gh workflow run products.aspose.org.yml -f environment=staging` |
+| [GitHub-hosted / reference.aspose.org](https://github.com/Aspose/aspose.org-workflows/actions/workflows/reference.aspose.org.yml) | `reference.aspose.org.yml` | Build and deploy reference.aspose.org | Manual, pipeline | `gh workflow run reference.aspose.org.yml -f environment=staging` |
+| [GitHub-hosted / releases.aspose.org](https://github.com/Aspose/aspose.org-workflows/actions/workflows/releases.aspose.org.yml) | `releases.aspose.org.yml` | Build and deploy releases.aspose.org | Manual, pipeline | `gh workflow run releases.aspose.org.yml -f environment=staging` |
+| [GitHub-hosted / websites.aspose.org](https://github.com/Aspose/aspose.org-workflows/actions/workflows/websites.aspose.org.yml) | `websites.aspose.org.yml` | Build and deploy websites.aspose.org | Manual, pipeline | `gh workflow run websites.aspose.org.yml -f environment=staging` |
+| [GitHub-hosted / www.aspose.org](https://github.com/Aspose/aspose.org-workflows/actions/workflows/www.aspose.org.yml) | `www.aspose.org.yml` | Build and deploy www.aspose.org. Disabled in GitHub | Manual | `gh workflow run www.aspose.org.yml -f environment=staging` |
 
 ## Self-hosted deploys
 
