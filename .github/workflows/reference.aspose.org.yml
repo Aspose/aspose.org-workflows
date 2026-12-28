@@ -101,7 +101,7 @@ jobs:
           sparse-checkout: |
             configs
             layouts
-            themes
+            themes/docs
             assets
             static
             data
@@ -264,7 +264,7 @@ jobs:
           sparse-checkout: |
             configs
             layouts
-            themes
+            themes/docs
             assets
             static
             data
@@ -417,7 +417,7 @@ jobs:
           sparse-checkout: |
             configs
             layouts
-            themes
+            themes/docs
             assets
             static
             data
