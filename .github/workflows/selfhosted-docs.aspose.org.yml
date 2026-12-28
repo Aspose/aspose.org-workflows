@@ -24,14 +24,17 @@ jobs:
         shell: bash
         run: find "${GITHUB_WORKSPACE:?}" -mindepth 1 -delete
 
-      - name: Checkout site repo
+      - name: Checkout the site-checkout action
         uses: actions/checkout@v4
         with:
-          repository: Aspose/aspose.org
-          token: ${{ secrets.REPO_TOKEN }}
-          fetch-depth: 0
-          filter: blob:none
+          path: _wf
           persist-credentials: false
+          sparse-checkout: .github/actions/site-checkout
+
+      - name: Checkout site repo
+        uses: ./_wf/.github/actions/site-checkout
+        with:
+          token: ${{ secrets.REPO_TOKEN }}
           # Only what this site reads. If a template or script starts reading a new folder,
           # add it here: a missing folder can drop content without failing the build.
           sparse-checkout: |

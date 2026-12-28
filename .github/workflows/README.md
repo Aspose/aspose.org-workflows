@@ -115,6 +115,14 @@ These test the private repo from here.
 - The runner needs the VPN to reach storage.
 - A Hugo upgrade must change these files too. `tests/test_selfhosted_workflows.py` fails if the versions differ.
 
+## Repository store on the self-hosted runner
+
+The `selfhosted-<site>` workflows check out `Aspose/aspose.org` with [`.github/actions/site-checkout`](../actions/site-checkout/checkout.sh), from a store in `~/site-repo-store/` that every runner on the host shares. A run fetches only what changed into it.
+
+- It holds the private repository's full history, about 1.3 GB, and survives the workspace wipe.
+- It is safe to delete while no job is running; the next run downloads everything again.
+- To fill it without that download, from any clone on the host: `git init --bare ~/site-repo-store/aspose.org.git`, then `git --git-dir ~/site-repo-store/aspose.org.git fetch <clone> +refs/remotes/origin/main:refs/heads/main`.
+
 ## Changing a workflow
 
 - **Adding one:** add it to this page and start its name with its group. `tests/test_workflow_index.py` checks both.

@@ -1,0 +1,38 @@
+name: Check out the site repository from the runner's store
+description: For self-hosted Linux runners only. Replaces actions/checkout for Aspose/aspose.org.
+inputs:
+  token:
+    description: Token that can read Aspose/aspose.org
+    required: true
+  sparse-checkout:
+    description: Sparse patterns, one per line
+    required: true
+  cone:
+    description: Cone mode, as sparse-checkout-cone-mode of actions/checkout
+    default: "true"
+  ref:
+    description: Commit to check out. Empty means the tip of main
+    default: ""
+  path:
+    description: Folder under the workspace
+    default: "."
+  keep:
+    description: Untracked paths in that folder to leave alone, space separated
+    default: "_wf"
+outputs:
+  sha:
+    description: The commit checked out
+    value: ${{ steps.checkout.outputs.sha }}
+runs:
+  using: composite
+  steps:
+    - id: checkout
+      shell: bash
+      env:
+        TOKEN: ${{ inputs.token }}
+        SPARSE: ${{ inputs.sparse-checkout }}
+        CONE: ${{ inputs.cone }}
+        REF: ${{ inputs.ref }}
+        DEST: ${{ inputs.path }}
+        KEEP: ${{ inputs.keep }}
+      run: bash "$GITHUB_ACTION_PATH/checkout.sh"
