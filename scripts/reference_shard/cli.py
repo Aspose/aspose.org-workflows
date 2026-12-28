@@ -374,7 +374,9 @@ def publish(run: Run) -> None:
     composed = compose.compose(site, records, run.environment, {s: e["commit"] for s, e in releases.items()})
     listing = run.load("listing-publish.json")
     # A full run's shard jobs have uploaded their family pages already; rebuilt here they would lose their sidebar.
-    families = {s.split("/")[0] for s in changed} if run.shard or rollback else set()
+    # A rollback rewrites a family page only where the family gains or loses a platform, for the same reason.
+    rewritten = set(base["shards"]) ^ set(releases) if rollback else changed if run.shard else set()
+    families = {s.split("/")[0] for s in rewritten}
     if run.shard and not rollback:
         for path in (run.state / "family").rglob("index.html"):
             destination = public / path.relative_to(run.state / "family")

@@ -452,6 +452,7 @@ class EndToEnd(Temp):
 
             self.publish_job(True, "back", self.HOME, shard="", extra=("--rollback-to", "1"))
             after = self.objects()
+            self.assertEqual(after["imaging/index.html"], b"family")     # rebuilt: imaging lost a platform
             for key in ("index.html", "en/sitemap.xml", "llms.txt", "llms-full.txt", "imaging/llms.txt"):
                 self.assertNotIn(b"imaging/go/", after[key], key)
                 self.assertIn(b"imaging/net/", after[key], key)
