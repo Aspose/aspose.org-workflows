@@ -286,6 +286,25 @@ class Purge(unittest.TestCase):
             purge.purge([(f"{BASE}/", True)], "key", refuse)
 
 
+class Sections(Temp):
+    def test_folders_without_an_index_page_get_their_pages(self):
+        every = tree(self.dir / "all", {"ar/html/python/Attr.md": "a", "ar/imaging/_index.md": "i",
+                                        "ar/imaging/net/Probe.md": "p", "ar/note/_index.md": "n",
+                                        "ar/note/rust/_index.md": "r", "ar/note/rust/Page.md": "x"})
+        content = tree(self.dir / "some", {"ar/imaging/_index.md": "i", "ar/note/_index.md": "n",
+                                           "ar/note/rust/_index.md": "r"})
+        added = published.complete_sections(content, every, ["ar", "de"])
+        self.assertEqual(added, ["ar/html", "ar/html/python", "ar/imaging/net"])
+        self.assertTrue((content / "ar/html/python/Attr.md").is_file())
+        self.assertTrue((content / "ar/imaging/net/Probe.md").is_file())
+        self.assertFalse((content / "ar/note/rust/Page.md").exists())
+
+        # an unpublished platform without an index page is still left out
+        published.prune(content, ["ar"], {("ar", "html", "python")})
+        self.assertTrue((content / "ar/html/python/Attr.md").is_file())
+        self.assertFalse((content / "ar/imaging/net").exists())
+
+
 class EndToEnd(Temp):
     """The steps in workflow order on a two-shard site: imaging/net is live, imaging/go is being added."""
 

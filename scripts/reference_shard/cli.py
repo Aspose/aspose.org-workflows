@@ -247,6 +247,8 @@ def plan(run: Run) -> None:
         changed |= set(new_releases(run))
         if run.shard:
             changed.add(run.shard)
+    added = published.complete_sections(CONTENT, EVERY_PAGE, run.languages())
+    say(f"Added the pages of {len(added)} folders that have no index page.")
     run.keep("base.json", base)
     run.keep("changed.json", sorted(changed))
     listing = run.store.listing()

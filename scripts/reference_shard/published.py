@@ -28,6 +28,23 @@ def link_key(path: str) -> str:
     return path[1:] + "index.html" if path.endswith("/") else path[1:]
 
 
+def complete_sections(content_root: Path, every_root: Path, langs: list[str]) -> list[str]:
+    """Give the index-pages checkout the pages of every family or platform folder that has no index page of its own.
+
+    Hugo builds such a section, its date and its translation links only from the pages in it. Without them the family
+    page of a partly translated language is missing from the site build."""
+    added = []
+    for lang in langs:
+        root = every_root / lang
+        for folder in sorted(p for p in [*root.glob("*"), *root.glob("*/*")] if p.is_dir()):
+            if any(p.is_file() for p in (folder / "_index.md", folder / "index.md", folder.parent / f"{folder.name}.md")):
+                continue
+            relative = folder.relative_to(every_root)
+            shutil.copytree(folder, content_root / relative, dirs_exist_ok=True)
+            added.append(relative.as_posix())
+    return added
+
+
 def prune(content_root: Path, langs: list[str], keep: set[tuple[str, str, str]]) -> list[str]:
     """Remove unpublished platforms from the checked-out tree so that no page lists them. A family whose platforms
     are all unpublished goes too."""
@@ -35,7 +52,7 @@ def prune(content_root: Path, langs: list[str], keep: set[tuple[str, str, str]])
     for lang in langs:
         root = content_root / lang
         for family in sorted(p for p in root.glob("*") if p.is_dir()):
-            platforms = sorted(p for p in family.glob("*") if p.is_dir() and (p / "_index.md").is_file())
+            platforms = sorted(p for p in family.glob("*") if p.is_dir())
             gone = [p for p in platforms if (lang, family.name, p.name) not in keep]
             for folder in gone:
                 shutil.rmtree(folder)
