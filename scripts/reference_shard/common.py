@@ -8,7 +8,6 @@ from pathlib import Path
 HOSTS = {"production": "https://reference.aspose.org", "staging": "https://reference-qa.aspose.org"}
 BUCKETS = {"production": "reference-aspose-org", "staging": "reference-qa-aspose-org"}
 ENDPOINTS = {"production": "https://s3.dynabic.com", "staging": "https://s3-qa.dynabic.com"}
-MARKERS = "_deploy-incomplete/"
 CONTENT = Path("content/reference.aspose.org")
 SHARD = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*/[a-z0-9]+(?:-[a-z0-9]+)*")
 
@@ -34,10 +33,6 @@ def prefix(lang: str) -> str:
 def page_key(lang: str, path: str) -> str:
     """The storage key of the page at /path/ in this language ('' is the home page)."""
     return f"{prefix(lang)}{path}/index.html" if path else f"{prefix(lang)}index.html"
-
-
-def marker_key(shard: str) -> str:
-    return MARKERS + shard
 
 
 def check_shard(shard: str, content_root: Path) -> tuple[str, str]:

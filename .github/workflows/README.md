@@ -35,18 +35,28 @@ Manual only. Read the cautions below before starting one.
 
 ### One shard of reference.aspose.org
 
-Deploys one `family/platform`, then merges it into the home pages, sitemaps and LLM files. Nothing is deleted, and those files are never rebuilt over the live ones.
+Deploys one `family/platform`. What is published is recorded in a release ledger in the bucket (`_deploy-state/`), and the home pages, sitemaps and LLM files are composed from it. Nothing is deleted.
 
 ```
-gh workflow run selfhosted-reference.aspose.org.yml -f environment=staging -f shard=imaging/go                   # dry run: writes nothing
-gh workflow run selfhosted-reference.aspose.org.yml -f environment=staging -f shard=imaging/go -f publish=true   # publish
-gh workflow run selfhosted-reference.aspose.org.yml -f environment=staging -f restore_run=<run id>              # put the saved files back
+W=selfhosted-reference.aspose.org.yml
+gh workflow run $W -f environment=staging -f ledger=bootstrap                        # once: dry run of the first ledger
+gh workflow run $W -f environment=staging -f ledger=bootstrap -f publish=true        # once: create it (writes no public file)
+gh workflow run $W -f environment=staging -f shard=imaging/go                        # dry run: writes nothing
+gh workflow run $W -f environment=staging -f shard=imaging/go -f publish=true        # publish
+gh workflow run $W -f environment=staging -f ledger=verify                           # do ledger and live agree?
+gh workflow run $W -f environment=staging -f rollback_to=<version> -f publish=true   # publish an earlier ledger version
 ```
 
-- Run state stays on the runner, in `~/reference-shard-state/<environment>/<run id>/`, for 30 days: `candidates/` (new files and LLM diffs, to read after a dry run) and `snapshot-*/` (what `restore_run` puts back).
-- `restore_run` restores home, 404, ai-agents, family pages, sitemaps and LLM files. It does not roll back shard pages.
-- A later full run rebuilds the sitemaps and LLM files from the whole repository, unpublished platforms included.
-- A dry run of a new platform still lists storage and builds the sitemaps, so it takes a good part of the time of a real run.
+| Situation | What to do |
+|---|---|
+| The `release` job failed | Fix and dispatch again. No listing changed |
+| The `publish` job failed or was cancelled | "Re-run failed jobs". It builds from the ledger, so repeating it is safe |
+| A published result is wrong | `rollback_to` an earlier version; dry run first. Every run's summary names its ledger version |
+| `verify` reports a difference | Something else wrote the files (usually a full run) |
+
+- **A full run does not record releases yet.** After one, the next publish would compose from older records. Run `ledger: verify` first.
+- Rollback restores what is listed, not the content of shard pages.
+- After a dry run, read `~/reference-shard-state/<environment>/<run id>/candidates/` on the runner: every new file, with diffs.
 
 ## Deploy
 
@@ -92,6 +102,7 @@ These test the private repo from here.
 
 | Workflow | File | What it does | Runs | Start by hand |
 |---|---|---|---|---|
+| [Test / Reference Shard Tests](https://github.com/Aspose/aspose.org-workflows/actions/workflows/reference-shard-tests.yml) | `reference-shard-tests.yml` | Tests for the one-shard deploy and the runner store | Pull requests; manual | `gh workflow run reference-shard-tests.yml` |
 | [Test / llms Generator Tests](https://github.com/Aspose/aspose.org-workflows/actions/workflows/generator-tests.yml) | `generator-tests.yml` | llms generator tests | Daily 06:41; manual | `gh workflow run generator-tests.yml` |
 | [Test / Governance Tests (Windows)](https://github.com/Aspose/aspose.org-workflows/actions/workflows/governance-tests-windows.yml) | `governance-tests-windows.yml` | Governance tests on Windows | Daily 03:37; manual | `gh workflow run governance-tests-windows.yml` |
 | [Test / LLMs Output Regeneration (smoke test)](https://github.com/Aspose/aspose.org-workflows/actions/workflows/llms-generation.yml) | `llms-generation.yml` | Regenerate LLM output as a smoke test | Daily 04:11; manual | `gh workflow run llms-generation.yml` |

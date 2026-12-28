@@ -1,4 +1,4 @@
-"""Which platforms are published, what the home page may link, and the checks on a new home page."""
+"""What the home page may link, and the checks on a new home page. What is published comes from the ledger."""
 from __future__ import annotations
 
 import re
@@ -6,17 +6,8 @@ import shutil
 import urllib.parse
 from pathlib import Path
 
-from .common import CONTENT, HOSTS, Stop, is_unlisted, marker_key, page_key
-from .store import parallel, text_of
-
-
-def candidates(content_root: Path, langs: list[str]) -> list[tuple[str, str, str]]:
-    """Every (language, family, platform) the repository has a platform page for."""
-    found = []
-    for lang in langs:
-        for index in sorted((content_root / lang).glob("*/*/_index.md")):
-            found.append((lang, index.parent.parent.name, index.parent.name))
-    return found
+from .common import CONTENT, HOSTS, Stop, is_unlisted
+from .store import parallel
 
 
 def links(html: str, environment: str) -> set[str]:
@@ -37,29 +28,6 @@ def link_key(path: str) -> str:
     return path[1:] + "index.html" if path.endswith("/") else path[1:]
 
 
-def published(store, content_root: Path, langs: list[str], environment: str,
-              this_shard: str) -> set[tuple[str, str, str]]:
-    """A platform is published in a language if its index page is in storage and it is not a half-uploaded new shard
-    (an incomplete marker and no link on the live home page). The shard of this run always counts."""
-    all_candidates = candidates(content_root, langs)
-    home_links = {}
-    for lang, text in zip(langs, parallel(lambda l: text_of(store, page_key(l, "")), langs)):
-        if text is None and lang == "en":
-            raise Stop("the live home page cannot be read: wrong bucket or credentials")
-        home_links[lang] = links(text or "", environment)
-    present = parallel(lambda c: store.head(page_key(c[0], f"{c[1]}/{c[2]}")) is not None, all_candidates)
-    shards = sorted({f"{f}/{p}" for _, f, p in all_candidates})
-    incomplete = {s for s, body in zip(shards, parallel(lambda s: store.get(marker_key(s)), shards))
-                  if body == b"incomplete"}
-    result = set()
-    for (lang, family, platform), there in zip(all_candidates, present):
-        shard = f"{family}/{platform}"
-        linked = f"/{'' if lang == 'en' else lang + '/'}{shard}/" in home_links[lang]
-        if shard == this_shard or (there and (shard not in incomplete or linked)):
-            result.add((lang, family, platform))
-    return result
-
-
 def prune(content_root: Path, langs: list[str], keep: set[tuple[str, str, str]]) -> list[str]:
     """Remove unpublished platforms from the checked-out tree so that no page lists them. A family whose platforms
     are all unpublished goes too."""
@@ -78,8 +46,16 @@ def prune(content_root: Path, langs: list[str], keep: set[tuple[str, str, str]])
     return removed
 
 
+def _withdrawn(path: str, lang: str, shards: set[str]) -> bool:
+    """A link a rollback takes away on purpose: one of those platforms, or a family page or text file of theirs."""
+    head = "/" if lang == "en" else f"/{lang}/"
+    rest = path[len(head):] if path.startswith(head) else path[1:]
+    families = {s.split("/")[0] for s in shards}
+    return any(rest.startswith(f"{s}/") or rest.startswith(f"{s}.") for s in shards) or rest.strip("/") in families
+
+
 def gate_home(new: dict[str, str], old: dict[str, str | None], exists, environment: str, shard: str,
-              content_root: Path = CONTENT) -> dict:
+              content_root: Path = CONTENT, may_remove: set[str] = frozenset()) -> dict:
     """Check the new home pages ({language: html}) against the live ones. Raises on any failure; returns the changes."""
     report, problems = {}, []
     wanted = set()
@@ -93,14 +69,14 @@ def gate_home(new: dict[str, str], old: dict[str, str | None], exists, environme
     for lang, html in new.items():
         after, before = links(html, environment), links(old.get(lang) or "", environment)
         dead = sorted(path for path in after if not there[path])
-        lost = sorted(path for path in before - after if there[path])
+        lost = sorted(path for path in before - after if there[path] and not _withdrawn(path, lang, may_remove))
         if dead:
             problems.append(f"{lang}: links that would return 404: {dead[:10]}")
         if lost:
             problems.append(f"{lang}: live links that would disappear: {lost[:10]}")
         index = content_root / lang / shard / "_index.md"
         path = f"/{'' if lang == 'en' else lang + '/'}{shard}/"
-        if index.is_file() and not is_unlisted(index) and path not in after:
+        if shard and index.is_file() and not is_unlisted(index) and path not in after:
             problems.append(f"{lang}: {path} is not linked")
         report[lang] = {"added": sorted(after - before), "removed": sorted(before - after)}
     if problems:

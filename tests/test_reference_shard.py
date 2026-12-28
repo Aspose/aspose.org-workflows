@@ -16,7 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
-from reference_shard import audit, cli, llms_merge, published, purge, sitemap_merge, snapshot, write_scope  # noqa: E402
+from reference_shard import audit, cli, ledger, llms_merge, published, purge, sitemap_merge, snapshot, write_scope  # noqa: E402
 from reference_shard.common import Stop, check_shard  # noqa: E402
 from reference_shard.store import S3Store  # noqa: E402
 
@@ -97,29 +97,11 @@ class Names(Temp):
                 check_shard(bad, content)
 
 
-class Published(Temp):
+class HomePages(Temp):
     def content(self):
         return tree(self.dir, {f"{lang}/{shard}/_index.md": "---\n---\n" for lang in LANGS
                                for shard in ("imaging/go", "imaging/net", "diagram/net")}
                     | {f"{lang}/{family}/_index.md": "---\n---\n" for lang in LANGS for family in ("imaging", "diagram")})
-
-    def test_published_set_marker_and_this_shard(self):
-        store, client = store_with({"index.html": '<a href="/imaging/net/">x</a>', "imaging/net/index.html": "p",
-                                    "diagram/net/index.html": "half"})
-        client.add("_deploy-incomplete/diagram/net", "incomplete")
-        client.add("_deploy-incomplete/imaging/net", "incomplete")    # already linked, so it stays
-        found = published.published(store, self.content(), LANGS, "production", "imaging/go")
-        self.assertEqual({f"{l}/{f}/{p}" for l, f, p in found},
-                         {"en/imaging/net", "en/imaging/go", "de/imaging/go"})
-
-    def test_an_error_is_never_read_as_absent(self):
-        store, client = store_with({"index.html": "x"})
-        client.broken = "403"
-        import time
-        original, time.sleep = time.sleep, lambda s: None
-        self.addCleanup(setattr, time, "sleep", original)
-        with self.assertRaises(Stop):
-            published.published(store, self.content(), LANGS, "production", "imaging/go")
 
     def test_prune_removes_unpublished_platforms_and_empty_families(self):
         content = self.content()
@@ -142,6 +124,12 @@ class Published(Temp):
                        {}):                                                                 # a language lost
             with self.assertRaises(Stop, msg=str(broken)):
                 published.gate_home(broken, old, live.__contains__, "production", "imaging/go", content)
+        # a rollback may take away what it names, and nothing else
+        published.gate_home({"en": ""}, {"en": '<a href="/imaging/go/">g</a>'}, live.__contains__, "production", "",
+                            content, may_remove={"imaging/go"})
+        with self.assertRaises(Stop):
+            published.gate_home({"en": ""}, {"en": '<a href="/imaging/net/">n</a>'}, live.__contains__, "production",
+                                "", content, may_remove={"imaging/go"})
 
 
 class WriteList(Temp):
@@ -162,15 +150,16 @@ class WriteList(Temp):
         public = tree(self.dir, {"index.html": "h", "de/index.html": "h", "de/404.html": "n",
                                  "imaging/index.html": "f", "imaging/index.xml": "feed", "ai-agents/index.html": "a",
                                  "sitemap.xml": "s"})
-        write, _ = write_scope.split(public, "home", "imaging/go", {"imaging/index.xml": "x", "index.html": "y"}, LANGS)
+        write, _ = write_scope.split(public, "home", "imaging/go", {"imaging/index.xml": "x", "index.html": "y"}, LANGS,
+                                     {"imaging"})
         self.assertEqual(sorted(write), ["ai-agents/index.html", "de/404.html", "de/index.html", "imaging/index.html",
                                          "index.html"])
 
-    def test_audit_allows_only_written_keys_and_the_marker(self):
+    def test_audit_allows_only_written_keys_and_the_ledger(self):
         changed = audit.changes({"a": "1", "b": "1", "c": "1"}, {"a": "1", "b": "2", "d": "1",
-                                                                  "_deploy-incomplete/x/y": "1"})
-        self.assertEqual(changed, {"b", "c", "d", "_deploy-incomplete/x/y"})
-        self.assertEqual([k for k in sorted(changed) if not write_scope.allowed_change(k, {"b", "d"}, "x/y")], ["c"])
+                                                                  "_deploy-state/current.json": "1"})
+        self.assertEqual(changed, {"b", "c", "d", "_deploy-state/current.json"})
+        self.assertEqual([k for k in sorted(changed) if not write_scope.allowed_change(k, {"b", "d"})], ["c"])
 
 
 class Snapshot(Temp):
@@ -228,52 +217,33 @@ def exists_in(*paths):
 
 
 class Sitemap(Temp):
-    LIVE = urlset(url("imaging/", "old"), url("imaging/net/", "old"), url("gone/", "old"))
-    FRESH = urlset(url("imaging/", "new"), url("imaging/go/", "new", ["de/imaging/go/"]), url("imaging/net/", "new"),
-                   url("diagram/net/", "new"))
-
-    def merge(self, exists=exists_in("imaging/", "imaging/go/", "imaging/net/")):
-        return sitemap_merge.merge(self.LIVE, self.FRESH, "en", "imaging/go", exists)
+    TEXT = urlset(url("imaging/"), url("imaging/go/"), url("imaging/net/"))
+    EMPTY = {"added": [], "updated": [], "removed_outside": []}
 
     def content(self):
         return tree(self.dir, {"en/imaging/_index.md": "---\n---\n", "en/imaging/go/_index.md": "---\n---\n",
                                "en/imaging/net/_index.md": "---\n---\n", "en/imaging/net/Old.md": "---\ndraft: true\n---\n",
                                "en/diagram/net/_index.md": "---\n---\n"})
 
-    def test_only_the_shard_and_its_family_change(self):
-        text, report = self.merge()
-        self.assertEqual(text, urlset(url("imaging/", "new"), url("imaging/go/", "new"), url("imaging/net/", "old")))
-        self.assertEqual(report["removed_outside"], [f"{BASE}/gone/"])
-        self.assertEqual(report["added_outside"], [])
-
-    def test_merging_nothing_is_byte_identical(self):
-        text, _ = sitemap_merge.merge(self.LIVE, self.LIVE, "en", "imaging/go",
-                                      exists_in("imaging/", "imaging/net/", "gone/"))
-        self.assertEqual(text, self.LIVE)
-
     def test_complete_passes_and_a_missing_or_extra_entry_fails(self):
         exists = exists_in("imaging/", "imaging/go/", "imaging/net/")
-        text, report = self.merge(exists)
-        counts = sitemap_merge.verify("en", "production", text, self.content(), "imaging/go", exists, report,
-                                      {"imaging/go"})
-        self.assertEqual((counts["listed"], counts["in_content_not_deployed"]), (3, 2))  # diagram, diagram/net
-        for broken in (text.replace(url("imaging/net/", "old"), ""),
-                       text.replace("</urlset>", url("nowhere/") + "</urlset>")):
+        content = self.content()
+
+        def verify(text):
+            return sitemap_merge.verify("en", "production", text, content, "imaging/go", exists, self.EMPTY,
+                                        {"imaging/go"})
+
+        self.assertEqual((verify(self.TEXT)["listed"], verify(self.TEXT)["in_content_not_deployed"]), (3, 2))
+        for broken in (self.TEXT.replace(url("imaging/net/"), ""),
+                       self.TEXT.replace("</urlset>", url("nowhere/") + "</urlset>")):
             with self.assertRaises(Stop):
-                sitemap_merge.verify("en", "production", broken, self.content(), "imaging/go", exists, report, set())
+                verify(broken)
 
     def test_expected_pages_follow_the_content_rules(self):
         content = tree(self.dir, {"de/imaging/go/Image Probe.md": "---\n---\n",
                                   "de/imaging/go/Value.md": "---\n_build:\n  list: never\n---\n"})
         self.assertEqual(sitemap_merge.expected_keys(content, "de"),
                          {"de/imaging/index.html", "de/imaging/go/index.html", "de/imaging/go/image-probe/index.html"})
-
-    def test_index_changes_dates_only_for_changed_languages(self):
-        def index(date):
-            return "".join(f"<sitemap><loc>{BASE}/{l}/sitemap.xml</loc><lastmod>{date}</lastmod></sitemap>" for l in LANGS)
-        merged = sitemap_merge.merge_index(index("1"), index("2"), ["de"], LANGS)
-        self.assertEqual(merged.count("<lastmod>2</lastmod>"), 1)
-        self.assertIn(f"{BASE}/en/sitemap.xml</loc><lastmod>1<", merged)
 
 
 def block(path, body="text"):
@@ -287,50 +257,16 @@ def bullet(path, text="d"):
 class Llms(Temp):
     KNOWN = {"imaging/go", "imaging/net", "imaging/typescript", "diagram/net"}
 
-    def pub(self, platforms=("imaging/go", "imaging/net")):
-        return llms_merge.Published(set(platforms), self.KNOWN, "imaging/go", "production")
-
-    def test_full_text_changes_only_the_shard(self):
-        home = block("", f"## Related Topics\n- [F]({BASE}/diagram/): d\n  - Platforms: [N]({BASE}/diagram/net/)\n"
-                         f"- [F]({BASE}/imaging/): i\n  - Platforms: [N]({BASE}/imaging/net/), [T]({BASE}/imaging/typescript/)")
-        live = llms_merge.SEPARATOR.join([home, block("diagram/net/x"), block("imaging/", "f"),
-                                          block("imaging/net/", "live text"), block("imaging/typescript/")])
-        new = llms_merge.SEPARATOR.join([home, block("diagram/net/x"), block("imaging/", "f"), block("imaging/go/"),
-                                         block("imaging/go/probe"), block("imaging/net/", "newer text"),
-                                         block("imaging/typescript/")])
-        merged = llms_merge.merge_full(live, new, self.pub())
-        llms_merge.check(live, merged, self.pub())
-        self.assertEqual([u for u, _ in llms_merge.split_full(merged, "production")],
-                         [f"{BASE}/{p}" for p in ("", "imaging/", "imaging/go/", "imaging/go/probe", "imaging/net/")])
-        self.assertIn("live text", merged)
-        self.assertNotIn("diagram", merged)
-        self.assertNotIn("typescript", merged)
+    def test_unpublished_platforms_leave_list_lines_and_inline_links(self):
+        hidden = llms_merge.Published({"imaging/net"}, self.KNOWN, "production")
+        text = (f"- [F]({BASE}/diagram/): d\n  - Platforms: [N]({BASE}/diagram/net/)\n"
+                f"- [F]({BASE}/imaging/): i\n  - Platforms: [N]({BASE}/imaging/net/), [T]({BASE}/imaging/typescript/)")
+        self.assertEqual(llms_merge.filter_lines(text, hidden),
+                         f"- [F]({BASE}/imaging/): i\n  - Platforms: [N]({BASE}/imaging/net/)")
 
     def test_round_trip_failure_stops(self):
         with self.assertRaises(Stop):
             llms_merge.split_full("junk\n" + block("a/"), "production")
-
-    def test_root_and_family_indexes(self):
-        def root(*sections):
-            return "\n\n## ".join(["# Site", "Notes\n- n"] + [f"{n}\n" + "\n".join(b) for n, b in sections])
-        live = root(("Aspose.Diagram", [bullet("diagram/"), bullet("diagram/net/")]),
-                    ("Aspose.Imaging", [bullet("imaging/"), bullet("imaging/net/", "live")]))
-        new = root(("Aspose.Imaging", [bullet("imaging/"), bullet("imaging/go/"), bullet("imaging/net/", "newer")]))
-        merged = llms_merge.merge_root(live, new, self.pub())
-        self.assertEqual(merged, root(("Aspose.Imaging",
-                                       [bullet("imaging/"), bullet("imaging/go/"), bullet("imaging/net/", "live")])))
-        family = f"# F\n\n## Products\n{bullet('imaging/net/', 'live')}\n{bullet('imaging/typescript/')}\n\n## Pages\n- p"
-        result = llms_merge.merge_family(
-            family, f"# F\n\n## Products\n{bullet('imaging/go/')}\n\n## Pages\n- p", self.pub())
-        self.assertEqual(result, f"# F\n\n## Products\n{bullet('imaging/go/')}\n{bullet('imaging/net/', 'live')}"
-                                 "\n\n## Pages\n- p")
-
-    def test_manifest(self):
-        live = json.dumps({"build": {}, "files": ["diagram/net/a.md", "imaging/net/a.md", "llms.txt"]})
-        new = json.dumps({"files": ["imaging/go/a.md", "imaging/net/b.md"]})
-        merged = json.loads(llms_merge.merge_manifest(live, new, self.pub(), "abc"))
-        self.assertEqual(merged["files"], ["imaging/go/a.md", "imaging/net/a.md", "llms.txt"])
-        self.assertEqual(merged["shards"], {"imaging/go": "abc"})
 
 
 class Purge(unittest.TestCase):
@@ -356,6 +292,7 @@ class EndToEnd(Temp):
     CONFIG = 'disableLanguages = []\n[languages.en]\nweight = 1\n[languages.de]\nweight = 2\n'
     HOME = '<a href="/imaging/">i</a><a href="/imaging/net/">n</a>'
     NEW_HOME = HOME + '<a href="/imaging/go/">g</a>'
+    ROOT = "content/reference.aspose.org/"
 
     def setUp(self):
         super().setUp()
@@ -363,102 +300,160 @@ class EndToEnd(Temp):
         previous = os.getcwd()
         os.chdir(self.dir)
         self.addCleanup(os.chdir, previous)
-        content = "content/reference.aspose.org/en/"
-        tree(self.dir, {"configs/reference.aspose.org.toml": self.CONFIG,
-                        content + "_index.md": "---\n---\n", content + "imaging/_index.md": "---\n---\n",
-                        content + "imaging/go/_index.md": "---\n---\n", content + "imaging/net/_index.md": "---\n---\n"})
-        de = "content/reference.aspose.org/de/"
-        tree(self.dir, {de + "_index.md": "---\n---\n"})
-        self.live_map = {"en": urlset(url("imaging/", "old"), url("imaging/net/", "old")),
-                         "de": urlset(url("de/", "old"))}
-        english = urlset(url("imaging/", "old"), url("imaging/net/", "old"), url("", "old"))
-        self.live_map["en"] = english
-        index = "".join(f"<sitemap><loc>{BASE}/{l}/sitemap.xml</loc><lastmod>1</lastmod></sitemap>" for l in LANGS)
-        net_line, home_block = bullet("imaging/net/"), block("", f"- [F]({BASE}/imaging/): i")
-        self.full = llms_merge.SEPARATOR.join([home_block, block("imaging/", "f"), block("imaging/net/")])
-        self.live = {
+        self.checkout()
+        index = "".join(f"<sitemap><loc>{BASE}/{l}/sitemap.xml</loc><lastmod>2026-01-01</lastmod></sitemap>"
+                        for l in LANGS)
+        self.index = f"<sitemapindex>{index}</sitemapindex>"
+        net = bullet("imaging/net/")
+        live = {
             "index.html": self.HOME, "de/index.html": "de", "imaging/index.html": "f", "imaging/net/index.html": "n",
-            "llms.txt": "\n\n## ".join(["# Site", "Aspose.Imaging\n" + bullet("imaging/") + "\n" + net_line]),
-            "llms-full.txt": self.full, "imaging/llms.txt": f"# F\n\n## Products\n{net_line}\n\n## Pages\n- p",
-            "imaging/net/llms.txt": "x", "imaging.md": "m", "index.md": "m", "ai-agents.md": "a",
-            "llms-manifest.json": json.dumps({"files": ["llms.txt"]}),
-            "en/sitemap.xml": self.live_map["en"], "de/sitemap.xml": self.live_map["de"],
-            "sitemap.xml": f'<sitemapindex>{index}</sitemapindex>', "media/logo.png": "logo"}
+            "llms.txt": self.root_index(net),
+            "llms-full.txt": self.full(block("imaging/net/")), "imaging/llms.txt": self.family(net),
+            "imaging/net/llms.txt": "x", "imaging.md": "m", "imaging.txt": "m", "index.md": "m", "index.txt": "m",
+            "llms-manifest.json": json.dumps({"files": ["imaging.md", "imaging/net.md"]}),
+            "en/sitemap.xml": urlset(url(""), url("imaging/"), url("imaging/net/")), "de/sitemap.xml": urlset(url("de/")),
+            "sitemap.xml": self.index, "media/logo.png": "logo"}
         self.store, self.client = store_with()
-        for key, body in self.live.items():
+        for key, body in live.items():
             self.client.add(key, body)
         self.client.list_objects_v2 = self.listing
+
+    def root_index(self, *lines):
+        return "\n\n## ".join(["# Site", "Aspose.Imaging\n" + "\n".join([bullet("imaging/"), *lines])])
+
+    def family(self, *lines):
+        return "\n".join(["# F", "", "## Products", *lines, "", "## Pages", "- p"])
+
+    def full(self, *platforms):
+        return llms_merge.SEPARATOR.join([block("", f"- [F]({BASE}/imaging/): i"), block("imaging/", "f"), *platforms])
+
+    def checkout(self):
+        """Every job starts from a fresh checkout; prune() deletes from it."""
+        for tree_root in (self.ROOT, "all/" + self.ROOT):
+            tree(self.dir, {tree_root + p: "---\n---\n" for p in (
+                "en/_index.md", "en/imaging/_index.md", "en/imaging/go/_index.md", "en/imaging/net/_index.md",
+                "de/_index.md")} | {"configs/reference.aspose.org.toml": self.CONFIG})
 
     def listing(self, Bucket, Prefix, Delimiter="", **_):
         return {"Contents": [{"Key": k, "ETag": f'"{len(d)}-{hash(d)}"'} for k, (d, _) in self.client.objects.items()]}
 
-    def step(self, name, publish):
-        arguments = [name, "--environment", "production", "--shard", "imaging/go", "--state", "state"]
-        self.assertEqual(cli.main(arguments + (["--publish"] if publish else []), self.store), 0, name)
+    def step(self, name, publish=False, state="state", shard="imaging/go", code=0, extra=()):
+        arguments = [name, "--environment", "production", "--shard", shard, "--state", state, *extra]
+        self.assertEqual(cli.main(arguments + (["--publish"] if publish else []), self.store), code, name)
 
-    def build(self, files):
+    def build(self, folder, files):
         import shutil
-        shutil.rmtree("public", ignore_errors=True)
-        tree(Path("public"), files)
+        shutil.rmtree(folder, ignore_errors=True)
+        tree(Path(folder), files)
 
-    def run_all(self, publish):
-        llms_out = "llms-output/reference.aspose.org/"
-        net_line, go_line = bullet("imaging/net/"), bullet("imaging/go/")
-        tree(self.dir, {llms_out + "imaging/go/llms.txt": "g", llms_out + "imaging/go.md": "g",
-                        llms_out + "imaging/llms.txt": f"# F\n\n## Products\n{go_line}\n{net_line}\n\n## Pages\n- p",
-                        llms_out + "imaging.md": "m", llms_out + "index.md": "m",
-                        llms_out + "llms.txt": "\n\n## ".join(
-                            ["# Site", "Aspose.Imaging\n" + bullet("imaging/") + "\n" + go_line + "\n" + net_line]),
-                        llms_out + "llms-full.txt": llms_merge.SEPARATOR.join(
-                            [block("", f"- [F]({BASE}/imaging/): i"), block("imaging/", "f"), block("imaging/go/"),
-                             block("imaging/net/")]),
-                        llms_out + "llms-manifest.json": json.dumps({"files": ["imaging/go/llms.txt"]})})
-        self.step("resolve", publish)
-        self.step("prune", publish)
-        self.build({"imaging/go/index.html": "go", "media/logo.png": "newer logo"})
-        self.step("shard-prepare", publish)
-        self.step("marker", publish)
+    def builds(self, sitemap, llms):
+        self.build("public-sitemap", sitemap | {"sitemap.xml": self.index})
+        self.build("llms-output/reference.aspose.org", llms)
+
+    def release_job(self, publish, state):
+        go = bullet("imaging/go/")
+        self.checkout()
+        self.builds({"en/sitemap.xml": urlset(url("imaging/go/")), "de/sitemap.xml": urlset(url("de/"))},
+                    {"imaging/go/llms.txt": "g", "imaging/go.md": "g", "llms.txt": self.root_index(go),
+                     "llms-full.txt": self.full(block("imaging/go/")), "imaging/llms.txt": self.family(go),
+                     "llms-manifest.json": json.dumps({"files": ["imaging/go.md"]})})
+        self.step("resolve", publish, state)
+        self.step("prune", publish, state)
+        self.build("public", {"imaging/go/index.html": "go", "media/logo.png": "newer logo"})
+        self.step("shard-prepare", publish, state)
         if publish:     # stands in for hugo deploy
             for path in Path("public").rglob("*"):
                 if path.is_file():
                     self.client.add(path.relative_to("public").as_posix(), path.read_bytes())
-        self.step("shard-verify", publish)
-        self.step("prune", publish)
-        self.build({"index.html": self.NEW_HOME, "de/index.html": "de", "imaging/index.html": "family"})
-        self.step("home", publish)
-        self.build({"en/sitemap.xml": urlset(url("imaging/", "new"), url("imaging/go/", "new"),
-                                             url("imaging/net/", "new"), url("", "new")),
-                    "de/sitemap.xml": self.live_map["de"], "sitemap.xml": self.live["sitemap.xml"]})
-        self.step("sitemap", publish)
-        self.step("llms", publish)
-        self.step("audit", publish)
+        self.step("shard-verify", publish, state)
+        self.step("release", publish, state)
 
-    def test_dry_run_writes_nothing_and_publish_then_restore(self):
+    def publish_job(self, publish, state, home, shard="imaging/go", extra=(), code=0):
+        net, go = bullet("imaging/net/"), bullet("imaging/go/")
+        self.checkout()
+        self.builds({"en/sitemap.xml": urlset(url(""), url("imaging/")), "de/sitemap.xml": urlset(url("de/"))},
+                    {"llms.txt": self.root_index(go, net), "llms-full.txt": self.full(), "index.md": "m",
+                     "index.txt": "m", "imaging.md": "m", "imaging.txt": "m", "imaging/llms.txt": self.family(go, net),
+                     "llms-manifest.json": json.dumps({"files": ["imaging.md"]})})
+        for name in ("plan", "segments", "prune"):
+            self.step(name, publish, state, shard, extra=extra)
+        self.build("public", {"index.html": home, "de/index.html": "de", "imaging/index.html": "family"})
+        self.step("publish", publish, state, shard, code=code, extra=extra)
+        self.step("audit", publish, state, shard, extra=extra)
+
+    def objects(self, public_only=True):
+        return {k: v[0] for k, v in self.client.objects.items() if not (public_only and k.startswith("_deploy-state/"))}
+
+    def run_all(self):
+        self.step("bootstrap", publish=True, state="boot", shard="")
+        before = self.objects()
+
+        self.release_job(False, "dry")
+        self.publish_job(False, "dry", self.NEW_HOME)
+        self.assertEqual(self.objects(), before)
+        self.assertIn(b"/imaging/go/", Path("dry/candidates/index.html").read_bytes())
+        self.assertIn(b"imaging/go/", Path("dry/candidates/en/sitemap.xml").read_bytes())
+
+        self.release_job(True, "real")
+        self.publish_job(True, "real", self.NEW_HOME)
+        after = self.objects()
+        for key in ("index.html", "en/sitemap.xml", "llms.txt", "llms-full.txt", "imaging/llms.txt"):
+            self.assertIn(b"imaging/go/", after[key], key)
+            self.assertIn(b"imaging/net/", after[key], key)
+        self.assertEqual(after["media/logo.png"], b"logo")
+        self.step("verify", state="check", shard="")
+        return before
+
+    def test_bootstrap_dry_run_publish_and_rollback(self):
         from unittest import mock
-        before = dict(self.client.objects)
-        with mock.patch.object(cli, "check_urls"), mock.patch.object(purge, "purge") as purged:
-            self.run_all(publish=False)
-            self.assertEqual(self.client.objects, before)
-            purged.assert_not_called()
-            self.assertIn(b"/imaging/go/", Path("state/candidates/index.html").read_bytes())
+        with mock.patch.object(cli, "check_urls"), mock.patch.object(cli, "check_content"), \
+                mock.patch.object(purge, "purge"):
+            before = self.run_all()
+            published_state = ledger.Ledger(self.store).state()
+            self.assertEqual(sorted(published_state["shards"]), ["imaging/go", "imaging/net"])
 
-            import shutil
-            shutil.rmtree("state")
-            self.setUpContent()
-            self.run_all(publish=True)
-            objects = {k: v[0] for k, v in self.client.objects.items()}
-            self.assertIn(b"/imaging/go/", objects["index.html"])
-            self.assertIn(b"imaging/go/", objects["en/sitemap.xml"])
-            self.assertIn(b"imaging/go/", objects["llms-full.txt"])
-            self.assertEqual(objects["media/logo.png"], b"logo")
-            self.assertEqual(objects["_deploy-incomplete/imaging/go"], b"complete")
-            self.assertEqual(cli.main(["restore", "--environment", "production", "--state", "state"], self.store), 0)
-            for key in ("index.html", "en/sitemap.xml", "llms.txt", "llms-full.txt", "imaging/index.html"):
-                self.assertEqual(self.client.objects[key][0], before[key][0], key)
+            # publishing again changes nothing
+            unchanged = self.objects(public_only=False)
+            self.publish_job(True, "real", self.NEW_HOME)
+            self.assertEqual(self.objects(public_only=False), unchanged)
 
-    def setUpContent(self):
-        """prune() deletes from the checked-out tree; a new run starts from a fresh checkout."""
-        tree(self.dir, {"content/reference.aspose.org/en/imaging/net/_index.md": "---\n---\n"})
+            self.publish_job(True, "back", self.HOME, shard="", extra=("--rollback-to", "1"))
+            after = self.objects()
+            for key in ("index.html", "en/sitemap.xml", "llms.txt", "llms-full.txt", "imaging/llms.txt"):
+                self.assertNotIn(b"imaging/go/", after[key], key)
+                self.assertIn(b"imaging/net/", after[key], key)
+            self.assertEqual(sorted(ledger.Ledger(self.store).state()["shards"]), ["imaging/net"])
+
+    def test_a_failed_check_after_upload_restores_the_old_files(self):
+        from unittest import mock
+        with mock.patch.object(cli, "check_urls"), mock.patch.object(purge, "purge"):
+            with mock.patch.object(cli, "check_content"):
+                self.step("bootstrap", publish=True, state="boot", shard="")
+                self.release_job(True, "real")
+            before = self.objects()
+            with mock.patch.object(cli, "check_content", side_effect=Stop("stale")):
+                self.publish_job(True, "real", self.NEW_HOME, code=1)
+            self.assertEqual({k: self.objects()[k] for k in before}, before)
+
+    def test_a_cancel_during_upload_restores_the_old_files(self):
+        from unittest import mock
+        with mock.patch.object(cli, "check_urls"), mock.patch.object(cli, "check_content"), \
+                mock.patch.object(purge, "purge"):
+            self.step("bootstrap", publish=True, state="boot", shard="")
+            self.release_job(True, "real")
+            before = self.objects()
+            real = self.client.put_object
+
+            def cancel_once(**call):
+                if call["Key"] == "llms-full.txt":
+                    self.client.put_object = real
+                    raise KeyboardInterrupt
+                return real(**call)
+
+            self.client.put_object = cancel_once
+            with self.assertRaises(KeyboardInterrupt):
+                self.publish_job(True, "real", self.NEW_HOME)
+            self.assertEqual({k: self.objects()[k] for k in before}, before)
 
 
 if __name__ == "__main__":

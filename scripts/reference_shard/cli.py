@@ -2,8 +2,11 @@
 
     python -I _wf/scripts/reference_shard/cli.py <step> --environment E --shard F/P --state DIR [--publish]
 
---state is a folder passed from job to job: what was listed, written and saved. Without --publish nothing is written
-and nothing is purged; the candidate files and a report land in the state folder instead.
+Release job: resolve, prune, shard-prepare, shard-verify, release.
+Publish job: plan, segments, prune, publish. Also bootstrap (once), verify (read only) and audit.
+
+--state is a folder on the runner shared by the jobs of a run. Without --publish nothing is written and nothing is
+purged; the candidate files and diffs land in the state folder instead.
 """
 from __future__ import annotations
 
@@ -15,6 +18,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import sys
 import time
 import urllib.error
@@ -24,13 +28,18 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from reference_shard import audit, llms_merge, published, purge, sitemap_merge, snapshot, write_scope  # noqa: E402
+from reference_shard import audit, compose, fragments, ledger, published, purge, sitemap_merge  # noqa: E402
+from reference_shard import snapshot, write_scope  # noqa: E402
 from reference_shard.common import (CONTENT, HOSTS, Stop, active_languages, check_shard, load_config,  # noqa: E402
-                                    marker_key, page_key, prefix)
+                                    page_key, prefix)
 from reference_shard.store import S3Store, parallel, plain, text_of  # noqa: E402
 
 CONFIG = Path("configs/reference.aspose.org.toml")
+EVERY_PAGE = Path("all") / CONTENT          # a second checkout with every content file, for the completeness check
+LLMS = Path("llms-output") / "reference.aspose.org"
+SITEMAPS = Path("public-sitemap")
 BUDGET = 33000
+COMPARE_LIMIT = 5 * 1024 * 1024
 
 
 def say(text: str) -> None:
@@ -48,6 +57,7 @@ class Run:
         self.state = Path(args.state)
         self.state.mkdir(parents=True, exist_ok=True)
         self.store = store or S3Store(args.environment)
+        self.ledger = ledger.Ledger(self.store)
 
     def load(self, name: str, default=None):
         path = self.state / name
@@ -63,56 +73,82 @@ class Run:
     def languages(self) -> list[str]:
         return active_languages(load_config(CONFIG))
 
-    def planned(self) -> set[str]:
-        """Keys this run has written, or (in a dry run) would write."""
-        return set(self.load("planned-shard.json", [])) | set(self.load("planned-home.json", []))
-
-    def exists(self, listing):
-        planned = self.planned()
-        return lambda key: key in listing or key in planned
-
     def candidate(self, name: str, data: bytes) -> None:
         path = self.state / "candidates" / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
 
-    def purge(self, keys: list[str], shard: str = "") -> None:
-        if self.publish:
-            purge.purge(purge.targets(self.environment, keys, shard, self.languages()))
+    def base(self) -> dict:
+        state = self.ledger.state()
+        if state is None:
+            raise Stop("the ledger is empty: run bootstrap for this environment first")
+        return state
 
 
-# --- resolve -----------------------------------------------------------------------------------------------------
+def known_shards(content_root: Path = CONTENT) -> set[str]:
+    return {f"{p.parent.parent.name}/{p.parent.name}" for p in (content_root / "en").glob("*/*/_index.md")}
+
+
+def llm_names(known: set[str]) -> list[str]:
+    families = sorted({s.split("/")[0] for s in known})
+    return ["llms.txt", "llms-full.txt", "llms-manifest.json", "index.md", "index.txt",
+            *(name for f in families for name in (f"{f}/llms.txt", f"{f}.md", f"{f}.txt"))]
+
+
+def read_builds(known: set[str], environment: str, langs: list[str]) -> tuple[dict, dict]:
+    """Records from the sitemap build and the LLM generator output of this checkout."""
+    sitemaps = {lang: (SITEMAPS / lang / "sitemap.xml").read_text(encoding="utf-8")
+                for lang in langs if (SITEMAPS / lang / "sitemap.xml").is_file()}
+    if (SITEMAPS / "sitemap.xml").is_file():
+        sitemaps[""] = (SITEMAPS / "sitemap.xml").read_text(encoding="utf-8")
+    llms = {name: (LLMS / name).read_text(encoding="utf-8")
+            for name in llm_names(known) if (LLMS / name).is_file()}
+    return fragments.extract(sitemaps, llms, known, environment)
+
+
+def target(run: Run) -> tuple[dict, dict]:
+    """(the state this run builds from, the shard releases that will be published when it is done)."""
+    base = run.base()
+    if run.args.rollback_to:
+        return base, dict(run.ledger.earlier(run.args.rollback_to)["shards"])
+    return base, dict(base["shards"])
+
+
+# --- release job -------------------------------------------------------------------------------------------------
 
 def resolve(run: Run) -> None:
     family, platform = check_shard(run.shard, CONTENT)
+    (run.state / "listing-publish.json").unlink(missing_ok=True)     # left by an earlier attempt
     pages = sum(1 for p in (CONTENT / "en" / family / platform).rglob("*.md") if p.name != "_index.md")
-    rendered = pages * len(run.languages())
-    if rendered > BUDGET:
-        raise Stop(f"{run.shard} would render {rendered} pages, over the budget of {BUDGET}")
-    listing = run.store.listing()
-    if "index.html" not in listing:
+    if pages * len(run.languages()) > BUDGET:
+        raise Stop(f"{run.shard} would render {pages * len(run.languages())} pages, over the budget of {BUDGET}")
+    base = run.base()
+    if run.store.head("index.html") is None:
         raise Stop("storage has no home page: wrong bucket or credentials")
-    run.keep("listing-start.json", listing)
-    say(f"`{run.shard}`: {pages} English pages; {len(listing)} objects in storage; "
+    say(f"`{run.shard}`: {pages} English pages; ledger version {base['number']} with {len(base['shards'])} shards; "
         f"{'PUBLISH' if run.publish else 'dry run, nothing will be written'}.")
 
 
-# --- shard and home ----------------------------------------------------------------------------------------------
-
 def prune(run: Run) -> None:
+    """Take platforms that will not be published out of the checkout, so no page lists them."""
     langs = run.languages()
-    keep = published.published(run.store, CONTENT, langs, run.environment, run.shard)
+    _, releases = target(run)
+    this = tuple(run.shard.split("/")) if run.shard and not run.args.rollback_to else None
+    keep = {(lang, *this) for lang in langs} if this else set()
+    for shard, entry in releases.items():
+        family, platform = shard.split("/")
+        if (family, platform) != this:
+            record = run.ledger.get(shard, entry["release"])
+            keep |= {(lang, family, platform) for lang in record["sitemap"] if lang in langs}
     removed = published.prune(CONTENT, langs, keep)
-    run.keep("published.json", sorted(f"{f}/{p}" for lang, f, p in keep if lang == "en"))
-    say(f"{len(keep)} language/platform pages published. Left out of this build: {len(removed)} folders.\n"
-        + ", ".join(sorted({r.split('/', 1)[1] for r in removed})))
+    say(f"Left out of this build: {len(removed)} folders.\n" + ", ".join(sorted({r.split('/', 1)[1] for r in removed})))
 
 
-def scope(run: Run, job: str) -> list[str]:
+def scope(run: Run, job: str, families: set[str] = frozenset()) -> list[str]:
     """Reduce public/ to the files this job may write."""
     public = Path("public")
-    listing = run.load("listing-start.json")
-    write, skipped = write_scope.split(public, job, run.shard, listing, run.languages())
+    listing = run.load(f"listing-{job}.json")
+    write, skipped = write_scope.split(public, job, run.shard, listing, run.languages(), families)
     changed = []
     for key in skipped:
         data = (public / key).read_bytes()
@@ -129,24 +165,19 @@ def scope(run: Run, job: str) -> list[str]:
 def shard_prepare(run: Run) -> None:
     family, platform = run.shard.split("/")
     public = Path("public")
-    source = Path("llms-output") / "reference.aspose.org"
-    copies = [source / f"{run.shard}.md", source / f"{run.shard}.txt",
-              *sorted(p for p in (source / family / platform).rglob("*") if p.is_file())]
-    if not (source / family / platform / "llms.txt").is_file():
+    copies = [LLMS / f"{run.shard}.md", LLMS / f"{run.shard}.txt",
+              *sorted(p for p in (LLMS / family / platform).rglob("*") if p.is_file())]
+    if not (LLMS / family / platform / "llms.txt").is_file():
         raise Stop("the LLM generator produced no llms.txt for this shard")
     for path in copies:
         if path.is_file():
-            target = public / path.relative_to(source)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(path, target)
+            destination = public / path.relative_to(LLMS)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, destination)
+    run.keep("listing-shard.json", run.store.listing())
     write = scope(run, "shard")
     if page_key("en", run.shard) not in write:
         raise Stop("the build has no platform page for this shard")
-
-
-def marker(run: Run) -> None:
-    if run.publish:
-        run.store.put_raw(marker_key(run.shard), b"incomplete", {"ContentType": "text/plain"}, False)
 
 
 def shard_verify(run: Run) -> None:
@@ -165,10 +196,47 @@ def shard_verify(run: Run) -> None:
         raise Stop(f"{len(wrong)} files did not arrive: {wrong[:10]}")
     pages = [f"{HOSTS[run.environment]}/{prefix(l)}{run.shard}/" for l in run.languages()
              if page_key(l, run.shard) in keys]
-    run.purge([], run.shard)
+    purge.purge(purge.targets(run.environment, [], run.shard, run.languages()))
     check_urls(pages)
-    run.store.put_raw(marker_key(run.shard), b"complete", {"ContentType": "text/plain"}, False)
     say(f"Shard verified: {len(keys)} files in storage, {len(pages)} platform pages answer 200.")
+
+
+def release(run: Run) -> None:
+    """Record what was deployed. It counts only once the publish job names it in the ledger."""
+    _, shards = read_builds(known_shards(), run.environment, run.languages())
+    record = shards.get(run.shard)
+    if not record or not record["sitemap"].get("en") or not record["full"]:
+        raise Stop(f"the builds hold no sitemap entries or LLM text for {run.shard}")
+    public = Path("public")
+    record["pages"] = {key: hashlib.sha256(plain((public / key).read_bytes())).hexdigest()[:20]
+                       for key in run.load("planned-shard.json")}
+    identifier = run.ledger.put(run.shard, record) if run.publish else ""
+    run.keep("release.json", {"shard": run.shard, "release": identifier, "record": record,
+                              "commit": os.environ.get("CONTENT_SHA", "unknown")})
+    say(f"Release {identifier or '(dry run, not stored)'}: "
+        f"{sum(len(e) for e in record['sitemap'].values())} sitemap entries, {len(record['full'])} LLM pages.")
+
+
+# --- publish job -------------------------------------------------------------------------------------------------
+
+def plan(run: Run) -> None:
+    """Take the starting picture and name the families whose pages must be rebuilt."""
+    base, releases = target(run)
+    changed = {s for s in set(base["shards"]) | set(releases) if base["shards"].get(s) != releases.get(s)}
+    if run.shard and not run.args.rollback_to:
+        changed.add(run.shard)
+    run.keep("base.json", base)
+    run.keep("changed.json", sorted(changed))
+    listing = run.store.listing()
+    run.keep("listing-publish.json", listing)
+    run.keep("listing-home.json", listing)
+
+
+def segments(run: Run) -> None:
+    """Add the pages of the affected families to the home build."""
+    with open(CONFIG, "a", encoding="utf-8") as handle:
+        for family in sorted({s.split("/")[0] for s in run.load("changed.json")}):
+            handle.write(f'\n[[segments.shared.includes]]\n  path = "/{family}"\n')
 
 
 def status(url: str) -> int | str:
@@ -182,201 +250,255 @@ def status(url: str) -> int | str:
         return type(error).__name__
 
 
-def check_urls(urls: list[str]) -> None:
-    pending = list(urls)
+def serves(item: tuple[str, bytes]) -> bool:
+    """Does the CDN hand out this content? Large files are compared by stored size only."""
+    url, stored = item
+    big = len(stored) > COMPARE_LIMIT
+    request = urllib.request.Request(url, method="HEAD" if big else "GET",
+                                     headers={"User-Agent": "aspose-shard-check"})
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            if not big:
+                return plain(response.read()) == plain(stored)
+            length = response.headers.get("Content-Length")
+            return length is None or int(length) == len(stored)
+    except OSError:
+        return False
+
+
+def retry(items: list, passes, what: str) -> None:
+    pending = list(items)
     for attempt in (1, 2, 3, 4):
-        results = parallel(status, pending)
-        failed = [(u, s) for u, s in zip(pending, results) if s != 200]
-        if not failed:
+        pending = [item for item, ok in zip(pending, parallel(passes, pending)) if not ok]
+        if not pending:
             return
-        pending = [u for u, _ in failed]
         time.sleep(attempt * 20)
-    raise Stop(f"{len(failed)} addresses do not answer 200: {failed[:10]}")
+    names = [item[0] if isinstance(item, tuple) else item for item in pending]
+    raise Stop(f"{len(pending)} addresses {what}: {names[:10]}")
 
 
-def home(run: Run) -> None:
-    """Check the new home pages and upload only the listed files."""
-    write = scope(run, "home")
+def check_urls(urls: list[str]) -> None:
+    retry(urls, lambda url: status(url) == 200, "do not answer 200")
+
+
+def check_content(run: Run, keys: list[str]) -> None:
+    host = HOSTS[run.environment]
+    items = [(host + "/" + (key[: -len("index.html")] if key.endswith("index.html") else key), run.store.get(key))
+             for key in keys]
+    retry(items, serves, "still serve other content after the purge")
+
+
+def check_sitemaps(run: Run, files: dict[str, str], releases: dict, exists, linked: dict[str, set[str]]) -> None:
+    """The composed sitemaps against the content files and storage, independently of the composer."""
+    known = known_shards(EVERY_PAGE)
+    families = {s.split("/")[0] for s in releases}
+    hidden_families = {s.split("/")[0] for s in known} - families
+    reports = []
+    for lang in run.languages():
+        key = f"{lang}/sitemap.xml"
+        if key not in files:
+            raise Stop(f"no sitemap would be published for {lang}")
+
+        def listed(page, lang=lang):
+            """A page that is expected in the sitemap: it exists and belongs to nothing unpublished."""
+            path = page[len(prefix(lang)):] if page.startswith(prefix(lang)) else page
+            parts = path.split("/")[:-1]
+            shard = "/".join(parts[:2])
+            if (shard in known and shard not in releases) or (parts and parts[0] in hidden_families):
+                return False
+            return exists(page)
+
+        platforms = {s for s in releases if f"/{prefix(lang)}{s}/" in linked.get(lang, set())}
+        counts = sitemap_merge.verify(lang, run.environment, files[key], EVERY_PAGE, run.shard, listed,
+                                      {"added": [], "updated": [], "removed_outside": []}, platforms)
+        reports.append(f"| {lang} | {counts['listed']} | {counts['in_content_not_deployed']} |")
+    say("Sitemap check passed.\n\n| lang | listed | not deployed |\n|---|---|---|\n" + "\n".join(reports))
+
+
+def publish(run: Run) -> None:
     langs, public = run.languages(), Path("public")
-    new, old, base = {}, {}, {}
-    for lang in langs:
-        key = page_key(lang, "")
-        meta = run.store.head(key)
-        old[lang], base[key] = text_of(run.store, key), meta["ETag"] if meta else None
-        if (public / key).is_file():
-            new[lang] = (public / key).read_text(encoding="utf-8")
-            run.candidate(key, (public / key).read_bytes())
-    listing = run.load("listing-start.json")
-    planned = run.planned()
+    rollback = run.args.rollback_to
+    base, releases = run.load("base.json"), target(run)[1]
+    changed = set(run.load("changed.json"))
+    if rollback:    # the version being restored also had its own site pages
+        site = run.ledger.get(ledger.SITE, run.ledger.earlier(rollback)["site"])
+    else:
+        site, _ = read_builds(known_shards(EVERY_PAGE), run.environment, langs)   # CONTENT has been pruned
+
+    records = {shard: run.ledger.get(shard, entry["release"]) for shard, entry in releases.items()
+               if rollback or shard != run.shard}
+    if run.shard and not rollback:
+        new = run.load("release.json")
+        if new["shard"] != run.shard:
+            raise Stop("the release in the state folder is for another shard")
+        records[run.shard] = new["record"]
+        releases[run.shard] = {"release": new["release"], "commit": new["commit"]}
+
+    composed = compose.compose(site, records, run.environment, {s: e["commit"] for s, e in releases.items()})
+    listing = run.load("listing-publish.json")
+    write_home = scope(run, "home", {s.split("/")[0] for s in changed})
+    planned = set(run.load("planned-shard.json", [])) | set(write_home) | set(composed)
 
     def exists(key):
         return key in planned or key in listing or run.store.head(key) is not None
 
-    report = published.gate_home(new, old, exists, run.environment, run.shard)
-    run.keep("home-links.json", {lang: sorted(published.links(html, run.environment)) for lang, html in new.items()})
+    new_home, old_home, base_tags = {}, {}, {}
+    for lang in langs:
+        key = page_key(lang, "")
+        meta = run.store.head(key)
+        old_home[lang], base_tags[key] = text_of(run.store, key), meta["ETag"] if meta else None
+        if (public / key).is_file():
+            new_home[lang] = (public / key).read_text(encoding="utf-8")
+    gone = set(base["shards"]) - set(releases)
+    report = published.gate_home(new_home, old_home, exists, run.environment, "" if rollback else run.shard,
+                                 may_remove=gone)
     say("Home gate passed.\n" + "\n".join(
         f"- {lang}: added {r['added']}, removed {r['removed']}" for lang, r in report.items()
         if r["added"] or r["removed"]))
-    if run.publish:
-        files = {key: (public / key).read_bytes() for key in write}
-        changed = snapshot.publish(run.store, files, listing, base, run.state / "snapshot-home")
-        run.keep("written-home.json", changed)
-        run.purge(changed)
-        check_urls([HOSTS[run.environment] + path for path in
-                    sorted({p for html in new.values() for p in published.links(html, run.environment)})])
-        say(f"Home published: {len(changed)} files; every link on every home page answers 200.")
+    check_sitemaps(run, composed, releases, exists,
+                   {lang: published.links(html, run.environment) for lang, html in new_home.items()})
 
-
-# --- sitemap -----------------------------------------------------------------------------------------------------
-
-def sitemap(run: Run) -> None:
-    langs, public = run.languages(), Path("public")
-    listing = run.store.listing()
-    exists = run.exists(listing)
-    home_links = run.load("home-links.json")
-    platforms = set(run.load("published.json"))
-    files, base, changed, reports = {}, {}, [], {}
-    for lang in [*langs, ""]:
-        key = f"{lang}/sitemap.xml" if lang else "sitemap.xml"
-        meta = run.store.head(key)
-        if meta is None:
-            raise Stop(f"there is no live {key} to merge into")
-        base[key] = meta["ETag"]
-    index = text_of(run.store, "sitemap.xml")
-    for lang in langs:
-        key = f"{lang}/sitemap.xml"
-        live = text_of(run.store, key)
-        fresh = (public / key).read_text(encoding="utf-8")
-        merged, report = sitemap_merge.merge(live, fresh, lang, run.shard, exists)
-        linked = {p for p in platforms
-                  if f"/{prefix(lang)}{p}/" in home_links.get(lang, [])}
-        counts = sitemap_merge.verify(lang, run.environment, merged, CONTENT, run.shard, exists, report, linked)
-        reports[lang] = dict(counts, **{name: len(value) for name, value in report.items()},
-                             added_outside_urls=report["added_outside"][:50],
-                             removed_outside_urls=report["removed_outside"])
-        if merged != live:
-            changed.append(lang)
-            files[key] = merged.encode("utf-8")
-            run.candidate(key, files[key])
-    merged_index = sitemap_merge.merge_index(index, (public / "sitemap.xml").read_text(encoding="utf-8"), changed, langs)
-    if merged_index != index:
-        files["sitemap.xml"] = merged_index.encode("utf-8")
-        run.candidate("sitemap.xml", files["sitemap.xml"])
-    run.keep("sitemap-report.json", reports)
-    say("Sitemap check passed.\n\n| lang | listed | added | removed | added outside shard | not deployed |\n"
-        "|---|---|---|---|---|---|\n" + "\n".join(
-            f"| {l} | {r['listed']} | {r['added']} | {r['removed']} | {r['added_outside']} |"
-            f" {r['in_content_not_deployed']} |" for l, r in reports.items()))
-    if run.publish and files:
-        written = snapshot.publish(run.store, files, listing, base, run.state / "snapshot-sitemap")
-        run.keep("written-sitemap.json", written)
-        run.purge(written)
-        try:
-            urls = []
-            for key, data in files.items():
-                if key != "sitemap.xml":
-                    _, entries, _ = sitemap_merge.parse(data.decode("utf-8"), key)
-                    lang = key.split("/")[0]
-                    new = [u for u in entries if sitemap_merge.in_scope(u, lang, run.shard)]
-                    sections = [u for u in entries if sitemap_merge.path_of(u).count("/") <= 1]
-                    urls += new + sections
-            every = [u for data in files.values() for u in re.findall(r"<loc>([^<]+)</loc>", data.decode("utf-8"))
-                     if not u.endswith(".xml")]
-            check_urls(sorted(set(urls + random.sample(every, min(2000, len(every))))))
-        except Stop:
-            snapshot.restore(run.store, run.state / "snapshot-sitemap")
-            run.purge(written)
-            raise
-    say(f"Sitemap: {len(files)} files {'published' if run.publish else 'would change'}.")
-
-
-# --- llms --------------------------------------------------------------------------------------------------------
-
-def llms(run: Run) -> None:
-    family = run.shard.split("/")[0]
-    source = Path("llms-output") / "reference.aspose.org"
-    platforms = set(run.load("published.json"))
-    known = {f"{p.parent.parent.name}/{p.parent.name}" for p in (CONTENT / "en").glob("*/*/_index.md")}
-    pub = llms_merge.Published(platforms, known, run.shard, run.environment)
-    listing = run.store.listing()
-    commit = os.environ.get("CONTENT_SHA", "unknown")
-
-    def new(name):
-        return (source / name).read_text(encoding="utf-8")
-
-    files, base = {}, {}
-    def current(key):
-        meta = run.store.head(key)
-        base[key] = meta["ETag"] if meta else None
-        return text_of(run.store, key)
-
-    for key, merge in (("llms-full.txt", llms_merge.merge_full), ("llms.txt", llms_merge.merge_root),
-                       (f"{family}/llms.txt", llms_merge.merge_family), ("llms-manifest.json", None)):
-        live = current(key)
-        if live is None and key == f"{family}/llms.txt":
-            files[key] = llms_merge.filter_lines(new(key), pub).encode("utf-8")
-            continue
-        if live is None:
-            raise Stop(f"there is no live {key} to merge into")
-        if merge is None:
-            text = llms_merge.merge_manifest(live, new(key), pub, commit)
-        else:
-            text = merge(live, new(key), pub)
-        if key == "llms-full.txt":
-            llms_merge.check(live, text, pub)
-        if text != live:
-            files[key] = text.encode("utf-8")
-            diff = difflib.unified_diff(live.splitlines(), text.splitlines(), "live", "new", lineterm="", n=1)
+    files = {key: text.encode("utf-8") for key, text in composed.items()}
+    files |= {key: (public / key).read_bytes() for key in write_home}
+    live = dict(zip(files, parallel(run.store.get, files)))
+    differing = {key: data for key, data in files.items() if live[key] is None or plain(live[key]) != plain(data)}
+    for key, data in differing.items():
+        run.candidate(key, plain(data))
+        if live[key] is not None and not key.endswith("sitemap.xml"):
+            diff = difflib.unified_diff(plain(live[key]).decode("utf-8", "replace").splitlines(),
+                                        plain(data).decode("utf-8", "replace").splitlines(),
+                                        "live", "new", lineterm="", n=1)
             run.candidate(f"{key}.diff", "\n".join(list(diff)[:5000]).encode("utf-8"))
-    for name in (f"{family}.md", f"{family}.txt", "index.md", "index.txt"):
-        if (source / name).is_file():
-            current(name)
-            files[name] = llms_merge.filter_lines(new(name), pub).encode("utf-8")
-    for key, data in files.items():
-        run.candidate(key, data)
-    exists = run.exists(listing)
-    root = files.get("llms.txt", b"").decode("utf-8") or text_of(run.store, "llms.txt")
-    broken = [u for u in re.findall(r"\]\((%s/[^)]+\.(?:txt|md))\)" % re.escape(HOSTS[run.environment]), root)
-              if u[len(HOSTS[run.environment]) + 1:] not in files and not exists(u[len(HOSTS[run.environment]) + 1:])]
-    if broken:
-        raise Stop(f"llms.txt would link to missing files: {broken[:10]}")
-    if run.publish:
-        written = snapshot.publish(run.store, files, listing, base, run.state / "snapshot-llms")
-        run.keep("written-llms.json", written)
-        run.purge(written)
-        say(f"LLM files published: {written}")
+    say(f"Ledger: {len(releases)} shards after this run; changing {sorted(changed)}"
+        + (f"; no longer published: {sorted(gone)}" if gone else "")
+        + f".\n{len(differing)} global and home files differ from live: {sorted(differing)[:40]}")
+    run.keep("planned-publish.json", sorted(set(differing) | set(run.load("planned-shard.json", []))))
+
+    if not run.publish:
+        return
+    if rollback:
+        state = run.ledger.rollback(rollback)[0]
     else:
-        say(f"LLM files that would change: {sorted(files)}")
+        state = run.ledger.commit(base, run.ledger.put(ledger.SITE, site),
+                                  {run.shard: releases[run.shard]} if run.shard else None)
+    say(f"Ledger committed: version {state['number']}. If a later step fails, run publish again.")
+    if not differing:
+        return
+    folder = run.state / f"snapshot-{state['number']}"
+    written = snapshot.publish(run.store, differing, listing, base_tags, folder)
+    try:
+        purge.purge(purge.targets(run.environment, written))
+        check_content(run, written)
+        links = {p for html in new_home.values() for p in published.links(html, run.environment)}
+        entries = [u for key, text in composed.items() if key.endswith("/sitemap.xml")
+                   for u in re.findall(r"<loc>([^<]+)</loc>", text)]
+        check_urls(sorted({HOSTS[run.environment] + p for p in links}
+                          | set(random.sample(entries, min(2000, len(entries))))))
+    except BaseException:
+        snapshot.restore(run.store, folder)
+        purge.purge(purge.targets(run.environment, written))
+        raise
+    say(f"Published {len(written)} files; content checked through the CDN and every home link answers 200.")
 
 
-# --- audit and restore -------------------------------------------------------------------------------------------
+# --- bootstrap, verify, audit ------------------------------------------------------------------------------------
+
+def live_records(run: Run) -> tuple[dict, dict, dict[str, str]]:
+    """Records cut from what is live now, and the live files themselves."""
+    known, langs = known_shards(), run.languages()
+    names = [f"{l}/sitemap.xml" for l in langs] + ["sitemap.xml", *llm_names(known)]
+    texts = {name: text for name, text in zip(names, parallel(lambda n: text_of(run.store, n), names))
+             if text is not None}
+    for required in ("sitemap.xml", "en/sitemap.xml", "llms.txt", "llms-full.txt", "llms-manifest.json"):
+        if required not in texts:
+            raise Stop(f"there is no live {required}")
+    sitemaps = {l: texts[f"{l}/sitemap.xml"] for l in langs if f"{l}/sitemap.xml" in texts}
+    sitemaps[""] = texts["sitemap.xml"]
+    llms = {n: t for n, t in texts.items() if not n.endswith("sitemap.xml")}
+    site, shards = fragments.extract(sitemaps, llms, known, run.environment)
+    home = text_of(run.store, "index.html")
+    if home is None:
+        raise Stop("the live home page cannot be read: wrong bucket or credentials")
+    linked = published.links(home, run.environment)
+    present = {s: r for s, r in shards.items()
+               if f"/{s}/" in linked and run.store.head(page_key("en", s)) is not None}
+    return site, present, texts
+
+
+def differences(composed: dict[str, str], live: dict[str, str]) -> list[str]:
+    """What composing would change, file by file, in entries or lines."""
+    def pieces(name, text):
+        if name.endswith("sitemap.xml"):
+            return set(re.findall(r"<url>.*?</url>|<sitemap>.*?</sitemap>", text, re.S))
+        if name == "llms-manifest.json":
+            return set(json.loads(text)["files"])
+        if name == "llms-full.txt":
+            return set(text.split("\n\n---\n\n"))
+        return set(text.split("\n"))
+
+    result = []
+    for name in sorted(set(composed) | set(live)):
+        before = pieces(name, live[name]) if name in live else set()
+        after = pieces(name, composed[name]) if name in composed else set()
+        if before != after:
+            result.append(f"{name}: {len(before - after)} gone, {len(after - before)} new")
+    return result
+
+
+def bootstrap(run: Run) -> None:
+    """Fill the ledger from the live files. Writes only the ledger; no public file changes."""
+    if run.ledger.state() is not None:
+        raise Stop("this environment already has a ledger")
+    run.keep("listing-publish.json", run.store.listing())
+    site, shards, live = live_records(run)
+    composed = compose.compose(site, shards, run.environment)
+    for name, text in composed.items():
+        run.candidate(name, text.encode("utf-8"))
+    missing = sorted(set(site["known"]) - set(shards))
+    say(f"Bootstrap: {len(shards)} published shards; not published: {missing}.\n"
+        "Composed files against live:\n" + ("\n".join(f"- {d}" for d in differences(composed, live)) or "- identical"))
+    if run.publish:
+        state = run.ledger.commit(None, run.ledger.put(ledger.SITE, site),
+                                  {s: {"release": run.ledger.put(s, r), "commit": "bootstrap"}
+                                   for s, r in shards.items()})
+        say(f"Ledger created: version {state['number']}.")
+
+
+def verify(run: Run) -> None:
+    """Read only: do the ledger, storage and the live files agree?"""
+    state = run.base()
+    site, records, commits = run.ledger.records(state)
+    composed = compose.compose(site, records, run.environment, commits)
+    live = {n: t for n, t in zip(composed, parallel(lambda n: text_of(run.store, n), composed)) if t is not None}
+    drift = differences(composed, live)
+    missing = [s for s in records if run.store.head(page_key("en", s)) is None]
+    if drift or missing:
+        raise Stop(f"ledger version {state['number']} and live disagree. Pages missing: {missing}.\n"
+                   + "\n".join(drift[:40]))
+    say(f"Ledger version {state['number']} agrees with the live files ({len(records)} shards).")
+
 
 def audit_step(run: Run) -> None:
-    written = set()
-    if run.publish:
-        written |= set(run.load("planned-shard.json", []))
-        for job in ("home", "sitemap", "llms"):
-            written |= set(run.load(f"written-{job}.json", []))
-    changes = audit.changes(run.load("listing-start.json"), run.store.listing())
-    outside = [key for key in sorted(changes) if not write_scope.allowed_change(key, written, run.shard)]
-    say(f"Audit: {len(changes)} objects changed during the run; {len(outside)} outside the write list.")
+    job = "publish" if (run.state / "listing-publish.json").is_file() else "shard"
+    listing = run.load(f"listing-{job}.json", {})
+    if not listing:
+        say("Nothing was listed, so nothing was written.")
+        return
+    written = set(run.load(f"planned-{job}.json", [])) if run.publish else set()
+    changes = audit.changes(listing, run.store.listing())
+    outside = [k for k in sorted(changes) if not write_scope.allowed_change(k, written)]
+    say(f"Audit ({job}): {len(changes)} objects changed; {len(outside)} outside the write list.")
     if outside:
         raise Stop(f"objects changed outside the write list: {outside[:30]}")
 
 
-def restore(run: Run) -> None:
-    folders = sorted(p for p in run.state.rglob("manifest.json") if p.parent.name.startswith("snapshot-"))
-    if not folders:
-        raise Stop("no saved files in that run")
-    for manifest in folders:
-        keys = snapshot.restore(run.store, manifest.parent)
-        purge.purge(purge.targets(run.environment, keys))
-        say(f"Restored {len(keys)} files from {manifest.parent.name}.")
+STEPS = {"resolve": resolve, "prune": prune, "shard-prepare": shard_prepare, "shard-verify": shard_verify,
+         "release": release, "plan": plan, "segments": segments, "publish": publish, "bootstrap": bootstrap,
+         "verify": verify, "audit": audit_step}
 
 
-STEPS = {"resolve": resolve, "prune": prune, "shard-prepare": shard_prepare, "marker": marker,
-         "shard-verify": shard_verify, "home": home, "sitemap": sitemap, "llms": llms, "audit": audit_step,
-         "restore": restore}
+def cancelled(signum, frame):
+    raise KeyboardInterrupt(f"signal {signum}")
 
 
 def main(argv=None, store=None) -> int:
@@ -386,7 +508,9 @@ def main(argv=None, store=None) -> int:
     parser.add_argument("--shard", default=os.environ.get("SHARD", ""))
     parser.add_argument("--state", required=True)
     parser.add_argument("--publish", action="store_true")
+    parser.add_argument("--rollback-to", type=int, default=int(os.environ.get("ROLLBACK_TO") or 0))
     args = parser.parse_args(argv)
+    signal.signal(signal.SIGTERM, cancelled)
     try:
         STEPS[args.step](Run(args, store))
     except Stop as error:

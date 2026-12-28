@@ -1,4 +1,4 @@
-"""Merge one shard into the live sitemaps and check them against the content files and storage."""
+"""Read sitemaps, and check them against the content files and storage."""
 from __future__ import annotations
 
 import re
@@ -8,6 +8,7 @@ from pathlib import Path
 from .common import HOSTS, Stop, is_unlisted, page_key, prefix
 
 MAX_URLS, MAX_BYTES, MAX_OUTSIDE_REMOVALS = 50_000, 50 * 1024 * 1024, 50
+SITEMAP = re.compile(r"<sitemap>\s*<loc>([^<]+)</loc>(?:\s*<lastmod>([^<]*)</lastmod>)?\s*</sitemap>")
 ENTRY = re.compile(r"<url>.*?</url>", re.S)
 ALTERNATE = re.compile(r"""<xhtml:link\b[^>]*?\bhref="([^"]+)"[^>]*?/>""")
 
@@ -43,44 +44,6 @@ def in_scope(url: str, lang: str, shard: str) -> bool:
     path, family = path_of(url), shard.split("/")[0]
     head = prefix(lang)
     return path == head + family or path == head + shard or path.startswith(f"{head}{shard}/")
-
-
-def drop_dead_alternates(block: str, exists) -> str:
-    return ALTERNATE.sub(lambda m: m.group(0) if exists(key_of(m.group(1))) else "", block)
-
-
-def merge(live: str, fresh: str, lang: str, shard: str, exists) -> tuple[str, dict]:
-    """The live sitemap of one language with this shard replaced by the fresh build. Entries outside the shard stay
-    byte for byte unless their page is gone; published pages the live file lacks are added."""
-    header, old, footer = parse(live, f"live {lang}/sitemap.xml")
-    _, built, _ = parse(fresh, f"built {lang}/sitemap.xml")
-    report = {"added": [], "removed": [], "removed_outside": [], "added_outside": [], "updated": []}
-    result = {}
-    for loc, block in old.items():
-        scoped = in_scope(loc, lang, shard)
-        if not exists(key_of(loc)) or (scoped and loc not in built):
-            report["removed"].append(loc)
-            if not scoped:
-                report["removed_outside"].append(loc)
-            continue
-        result[loc] = drop_dead_alternates(built[loc], exists) if scoped else block
-        if result[loc] != block:
-            report["updated"].append(loc)
-    order, previous, after = list(result), None, {}
-    for loc, block in built.items():
-        if loc in result:
-            previous = loc
-        elif exists(key_of(loc)):
-            after.setdefault(previous, []).append(loc)
-            result[loc] = drop_dead_alternates(block, exists)
-            report["added"].append(loc)
-            if not in_scope(loc, lang, shard):
-                report["added_outside"].append(loc)
-    merged = list(after.get(None, []))
-    for loc in order:
-        merged += [loc, *after.get(loc, [])]
-    text = header + "".join(result[loc] for loc in merged) + footer
-    return (live if list(old.values()) == [result[l] for l in merged] else text), report
 
 
 def expected_keys(content_root: Path, lang: str) -> set[str]:
@@ -142,22 +105,3 @@ def verify(lang: str, environment: str, merged: str, content_root: Path, shard: 
 
 
 SITEMAP = re.compile(r"<sitemap>\s*<loc>([^<]+)</loc>(?:\s*<lastmod>([^<]*)</lastmod>)?\s*</sitemap>")
-
-
-def merge_index(live: str, fresh: str, changed: list[str], langs: list[str]) -> str:
-    """The live sitemap index with lastmod updated only for the languages whose file changed."""
-    def lang_of(url: str) -> str:
-        return path_of(url).split("/")[0]
-
-    listed = [lang_of(url) for url, _ in SITEMAP.findall(live)]
-    if sorted(listed) != sorted(langs):
-        raise Stop(f"the live sitemap index lists {sorted(listed)}, expected {sorted(langs)}")
-    dates = {lang_of(url): date for url, date in SITEMAP.findall(fresh)}
-
-    def update(match):
-        lang = lang_of(match.group(1))
-        if lang in changed and match.group(2) is not None and dates.get(lang):
-            return match.group(0).replace(f"<lastmod>{match.group(2)}</lastmod>", f"<lastmod>{dates[lang]}</lastmod>")
-        return match.group(0)
-
-    return SITEMAP.sub(update, live)

@@ -79,12 +79,22 @@ class SelfHostedWorkflows(unittest.TestCase):
 
     def test_one_shard_builds_use_the_full_run_flags(self):
         own = read("selfhosted-reference.aspose.org.yml")
-        for flag in ('--renderSegments "shared"', '--renderSegments "sitemap"', '--renderSegments "target"'):
-            self.assertEqual(own.count(flag), 2, flag)
+        # the full run's use of each segment, plus the shard jobs': the shard and the site each get their own sitemap
+        for segment, uses in (("shared", 2), ("sitemap", 3), ("target", 2)):
+            self.assertEqual(own.count(f'--renderSegments "{segment}"'), uses, segment)
 
     def test_full_run_jobs_are_off_for_a_shard(self):
         own = full_run(read("selfhosted-reference.aspose.org.yml"))
-        self.assertEqual(own.count("&& !github.event.inputs.shard && !github.event.inputs.restore_run"), 2)
+        guard = ("&& !github.event.inputs.shard && !github.event.inputs.rollback_to && "
+                 "github.event.inputs.ledger == 'none'")
+        self.assertEqual(own.count(guard), 2)
+
+    def test_the_shard_jobs_pin_what_they_download(self):
+        jobs = read("selfhosted-reference.aspose.org.yml").split(ONE_SHARD)[1].split("\n  cleanup:")[0]
+        for action in re.findall(r"uses: (actions/\S+)", jobs):
+            self.assertRegex(action, r"@[0-9a-f]{40}$")
+        self.assertEqual(jobs.count("pip install --require-hashes"), jobs.count("pip install"))
+        self.assertEqual(jobs.count("sha256sum -c"), jobs.count("wget "))
 
     def test_status_checker_does_not_watch_them(self):
         self.assertNotIn("Self-hosted", read("deploy-status-checker.yml"))

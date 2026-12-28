@@ -82,7 +82,7 @@ def publish(store, files: dict[str, bytes], listing: dict[str, str], base: dict[
 
     try:
         parallel(one, changed)
-    except Exception:
+    except BaseException:    # a cancel too
         restore(store, folder)
         raise
     return sorted(changed)

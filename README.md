@@ -79,6 +79,7 @@ Details, schedules and run commands are in the [workflow index](.github/workflow
 
 | Workflow | File |
 |---|---|
+| Test / Reference Shard Tests | [`reference-shard-tests.yml`](.github/workflows/reference-shard-tests.yml) |
 | Test / llms Generator Tests | [`generator-tests.yml`](.github/workflows/generator-tests.yml) |
 | Test / Governance Tests (Windows) | [`governance-tests-windows.yml`](.github/workflows/governance-tests-windows.yml) |
 | Test / LLMs Output Regeneration (smoke test) | [`llms-generation.yml`](.github/workflows/llms-generation.yml) |

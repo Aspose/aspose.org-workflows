@@ -120,7 +120,7 @@ def manifest_text(site: dict, shards: dict, published: Published, commits: dict[
 
 
 def compose(site: dict, shards: dict, environment: str, commits: dict[str, str] | None = None) -> dict[str, str]:
-    published = Published(set(shards), set(site["known"]), "", environment)
+    published = Published(set(shards), set(site["known"]), environment)
     unknown = sorted(set(shards) - published.known)
     if unknown:
         raise Stop(f"records for shards the site record does not know: {unknown}")
