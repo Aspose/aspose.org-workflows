@@ -32,17 +32,32 @@ def complete_sections(content_root: Path, every_root: Path, langs: list[str]) ->
     """Give the index-pages checkout the pages of every family or platform folder that has no index page of its own.
 
     Hugo builds such a section, its date and its translation links only from the pages in it. Without them the family
-    page of a partly translated language is missing from the site build."""
+    page of a partly translated language is missing from the site build. Returns the files added: they belong to the
+    sitemap build only and go out again before the pages are built, which have always been built from index pages."""
     added = []
     for lang in langs:
         root = every_root / lang
         for folder in sorted(p for p in [*root.glob("*"), *root.glob("*/*")] if p.is_dir()):
             if any(p.is_file() for p in (folder / "_index.md", folder / "index.md", folder.parent / f"{folder.name}.md")):
                 continue
-            relative = folder.relative_to(every_root)
-            shutil.copytree(folder, content_root / relative, dirs_exist_ok=True)
-            added.append(relative.as_posix())
+            for source in sorted(p for p in folder.rglob("*") if p.is_file()):
+                destination = content_root / source.relative_to(every_root)
+                if not destination.exists():
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(source, destination)
+                    added.append(destination.as_posix())
     return added
+
+
+def remove_added(files: list[str]) -> None:
+    """Take the files complete_sections added out again, and the folders that leaves empty."""
+    for name in files:
+        path = Path(name)
+        path.unlink(missing_ok=True)
+        for folder in path.parents:
+            if not folder.is_dir() or any(folder.iterdir()):
+                break
+            folder.rmdir()
 
 
 def prune(content_root: Path, langs: list[str], keep: set[tuple[str, str, str]]) -> list[str]:

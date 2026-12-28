@@ -294,7 +294,8 @@ class Sections(Temp):
         content = tree(self.dir / "some", {"ar/imaging/_index.md": "i", "ar/note/_index.md": "n",
                                            "ar/note/rust/_index.md": "r"})
         added = published.complete_sections(content, every, ["ar", "de"])
-        self.assertEqual(added, ["ar/html", "ar/html/python", "ar/imaging/net"])
+        self.assertEqual([Path(f).relative_to(content).as_posix() for f in added],
+                         ["ar/html/python/Attr.md", "ar/imaging/net/Probe.md"])
         self.assertTrue((content / "ar/html/python/Attr.md").is_file())
         self.assertTrue((content / "ar/imaging/net/Probe.md").is_file())
         self.assertFalse((content / "ar/note/rust/Page.md").exists())
@@ -303,6 +304,13 @@ class Sections(Temp):
         published.prune(content, ["ar"], {("ar", "html", "python")})
         self.assertTrue((content / "ar/html/python/Attr.md").is_file())
         self.assertFalse((content / "ar/imaging/net").exists())
+
+    def test_added_pages_go_out_again(self):
+        every = tree(self.dir / "all", {"ar/html/python/Attr.md": "a", "ar/note/_index.md": "n"})
+        content = tree(self.dir / "some", {"ar/note/_index.md": "n"})
+        published.remove_added(published.complete_sections(content, every, ["ar"]))
+        self.assertFalse((content / "ar/html").exists())
+        self.assertTrue((content / "ar/note/_index.md").is_file())
 
 
 class EndToEnd(Temp):
@@ -382,7 +390,8 @@ class EndToEnd(Temp):
                      "llms-manifest.json": json.dumps({"files": ["imaging/go.md"]})})
         self.step("resolve", publish, state)
         self.step("prune", publish, state)
-        self.build("public", {"imaging/go/index.html": "go", "media/logo.png": "newer logo"})
+        self.build("public", {"imaging/go/index.html": "go", "media/logo.png": "newer logo",
+                              "imaging/index.html": "family with the shard's sidebar"})
         self.step("shard-prepare", publish, state)
         if publish:     # stands in for hugo deploy
             for path in Path("public").rglob("*"):
@@ -424,6 +433,7 @@ class EndToEnd(Temp):
             self.assertIn(b"imaging/go/", after[key], key)
             self.assertIn(b"imaging/net/", after[key], key)
         self.assertEqual(after["media/logo.png"], b"logo")
+        self.assertIn(b"sidebar", after["imaging/index.html"])     # from the shard's build, not the home build
         self.step("verify", state="check", shard="")
         return before
 
@@ -467,6 +477,7 @@ class EndToEnd(Temp):
             self.assertEqual(sorted(state["shards"]), ["imaging/go", "imaging/net"])
             self.assertNotEqual(state["shards"]["imaging/net"]["commit"], "bootstrap")
             self.assertIn(b"imaging/go/", self.objects()["en/sitemap.xml"])
+            self.assertEqual(self.objects()["imaging/index.html"], b"f")     # the shard jobs' page stays
             self.step("verify", state="check", shard="")
 
     def test_a_failed_check_after_upload_restores_the_old_files(self):

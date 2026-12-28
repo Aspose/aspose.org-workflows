@@ -39,6 +39,7 @@ CONFIG = Path("configs/reference.aspose.org.toml")
 EVERY_PAGE = Path("all") / CONTENT          # a second checkout with every content file, for the completeness check
 LLMS = Path("llms-output") / "reference.aspose.org"
 SITEMAPS = Path("public-sitemap")
+ADDED = Path("added-sections.json")
 BUDGET = 33000
 COMPARE_LIMIT = 5 * 1024 * 1024
 
@@ -154,6 +155,9 @@ def prune(run: Run) -> None:
         family, platform = shard.split("/")
         keep = {k for k in keep if k[1:] != (family, platform)}
         keep |= {(lang, family, platform) for lang in new["record"]["sitemap"] if lang in langs}
+    if ADDED.is_file():
+        published.remove_added(json.loads(ADDED.read_text(encoding="utf-8")))
+        ADDED.unlink()
     removed = published.prune(CONTENT, langs, keep)
     say(f"Left out of this build: {len(removed)} folders.\n" + ", ".join(sorted({r.split('/', 1)[1] for r in removed})))
 
@@ -188,6 +192,13 @@ def shard_prepare(run: Run) -> None:
             destination = public / path.relative_to(LLMS)
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, destination)
+    # The family pages of this build list the shard's pages in their sidebar, as after a full run. Publish uses them.
+    shutil.rmtree(run.state / "family", ignore_errors=True)
+    for lang in run.languages():
+        key = page_key(lang, family)
+        if (public / key).is_file():
+            (run.state / "family" / key).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(public / key, run.state / "family" / key)
     run.keep("listing-shard.json", run.store.listing())
     write = scope(run, "shard")
     if page_key("en", run.shard) not in write:
@@ -248,7 +259,8 @@ def plan(run: Run) -> None:
         if run.shard:
             changed.add(run.shard)
     added = published.complete_sections(CONTENT, EVERY_PAGE, run.languages())
-    say(f"Added the pages of {len(added)} folders that have no index page.")
+    ADDED.write_text(json.dumps(added), encoding="utf-8")   # in the workspace, which every checkout cleans
+    say(f"Added {len(added)} pages of folders that have no index page, for the sitemap build.")
     run.keep("base.json", base)
     run.keep("changed.json", sorted(changed))
     listing = run.store.listing()
@@ -359,7 +371,14 @@ def publish(run: Run) -> None:
 
     composed = compose.compose(site, records, run.environment, {s: e["commit"] for s, e in releases.items()})
     listing = run.load("listing-publish.json")
-    write_home = scope(run, "home", {s.split("/")[0] for s in changed})
+    # A full run's shard jobs have uploaded their family pages already; rebuilt here they would lose their sidebar.
+    families = {s.split("/")[0] for s in changed} if run.shard or rollback else set()
+    if run.shard and not rollback:
+        for path in (run.state / "family").rglob("index.html"):
+            destination = public / path.relative_to(run.state / "family")
+            if destination.is_file():
+                shutil.copyfile(path, destination)
+    write_home = scope(run, "home", families)
     planned = set(run.load("planned-shard.json", [])) | set(write_home) | set(composed)
 
     def exists(key):
