@@ -48,7 +48,7 @@
 # Required secret (already used by every migrated workflow here): REPO_TOKEN -- a PAT whose owner
 # has admin access to Aspose/aspose.org (listing a repo's runners needs it).
 
-name: Runner Availability Watch
+name: Ops / Runner Availability Watch
 
 on:
   schedule:

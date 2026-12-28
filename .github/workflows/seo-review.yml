@@ -21,9 +21,9 @@
 #   GPT_OSS_API_KEY    - unrelated to the token fix; used by scripts/arbiter itself.
 #
 # To trigger manually:
-#   Aspose/aspose.org-workflows -> Actions -> SEO PR Review -> Run workflow
+#   Aspose/aspose.org-workflows -> Actions -> SEO / PR Review -> Run workflow
 
-name: SEO PR Review
+name: SEO / PR Review
 
 on:
   workflow_dispatch:

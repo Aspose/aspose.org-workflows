@@ -127,7 +127,7 @@
 # guarantee against a full history rewrite, which nothing short of a full
 # clone would be).
 
-name: Registry Watch (all registered package registries)
+name: Monitor / Registry Watch (all registered package registries)
 
 on:
   schedule:

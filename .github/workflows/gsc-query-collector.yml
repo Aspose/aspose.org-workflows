@@ -37,7 +37,7 @@
 # every subdomain in one run (e.g. an expired GOOGLE_CREDENTIALS_JSON), that
 # must not look identical to "7 unrelated per-property 403s" and report the
 # job green -- see the "systemic failure" check below.
-name: GSC Query Collector
+name: SEO / GSC Query Collector
 
 on:
   schedule:

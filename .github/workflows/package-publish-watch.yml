@@ -28,7 +28,7 @@
 #   REPO_TOKEN   - PAT with repo (full) scope on Aspose/aspose.org -- PRIMARY.
 #   GH_TOKEN     - same-shaped PAT, used only as a fallback if REPO_TOKEN is unset.
 
-name: Package Publish Watch (pypi/nuget/npm/go/cargo)
+name: Monitor / Package Publish Watch (pypi/nuget/npm/go/cargo)
 
 on:
   workflow_dispatch: {}

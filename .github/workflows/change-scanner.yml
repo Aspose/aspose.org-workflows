@@ -1,4 +1,4 @@
-name: Change Scanner
+name: Deploy / Change Scanner
 
 on:
   schedule:

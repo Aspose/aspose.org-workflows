@@ -1,4 +1,4 @@
-name: Submit Yandex Sitemap
+name: SEO / Submit Yandex Sitemap
 
 on:
   workflow_dispatch:

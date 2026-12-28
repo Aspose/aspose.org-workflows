@@ -32,7 +32,7 @@
 #   REPO_TOKEN   - PAT with repo (full) scope on Aspose/aspose.org -- PRIMARY.
 #   GH_TOKEN     - same-shaped PAT, used only as a fallback if REPO_TOKEN is unset.
 
-name: Maven Publish Watcher
+name: Monitor / Maven Publish Watcher
 
 on:
   workflow_dispatch: {}

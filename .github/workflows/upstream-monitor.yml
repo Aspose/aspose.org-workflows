@@ -127,7 +127,7 @@
 #   REPO_TOKEN   - PAT with repo (full) scope on Aspose/aspose.org -- PRIMARY.
 #   GH_TOKEN     - same-shaped PAT, used only as a fallback if REPO_TOKEN is unset.
 
-name: Upstream Drift Monitor
+name: Monitor / Upstream Drift
 
 on:
   schedule:

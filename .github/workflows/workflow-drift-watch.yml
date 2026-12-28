@@ -32,7 +32,7 @@
 #
 # Required secret (already used by every migrated workflow here): REPO_TOKEN.
 
-name: Workflow Drift Watch
+name: Ops / Workflow Drift Watch
 
 on:
   schedule:

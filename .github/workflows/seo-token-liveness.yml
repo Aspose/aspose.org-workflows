@@ -28,9 +28,9 @@
 #                     call, per this task's own design constraint).
 #
 # To trigger manually:
-#   Aspose/aspose.org-workflows -> Actions -> SEO Token Liveness Check -> Run workflow
+#   Aspose/aspose.org-workflows -> Actions -> SEO / Token Liveness Check -> Run workflow
 
-name: SEO Token Liveness Check
+name: SEO / Token Liveness Check
 
 on:
   schedule:
