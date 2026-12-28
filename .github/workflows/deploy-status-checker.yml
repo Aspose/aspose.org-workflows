@@ -3,13 +3,13 @@ name: Deploy / Status Checker
 on:
   workflow_run:
     workflows:
-      - "docs.aspose.org"
-      - "kb.aspose.org"
-      - "products.aspose.org"
-      - "reference.aspose.org"
-      - "websites.aspose.org"
-      - "blog.aspose.org"
-      - "releases.aspose.org"
+      - "GitHub-hosted / docs.aspose.org"
+      - "GitHub-hosted / kb.aspose.org"
+      - "GitHub-hosted / products.aspose.org"
+      - "GitHub-hosted / reference.aspose.org"
+      - "GitHub-hosted / websites.aspose.org"
+      - "GitHub-hosted / blog.aspose.org"
+      - "GitHub-hosted / releases.aspose.org"
     types:
       - completed
   schedule:

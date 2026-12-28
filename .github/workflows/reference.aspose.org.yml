@@ -1,4 +1,4 @@
-name: reference.aspose.org
+name: GitHub-hosted / reference.aspose.org
 on:
   workflow_dispatch:
     inputs:
