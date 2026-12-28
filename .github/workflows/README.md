@@ -54,7 +54,7 @@ gh workflow run $W -f environment=staging -f rollback_to=<version> -f publish=tr
 | A published result is wrong | `rollback_to` an earlier version; dry run first. Every run's summary names its ledger version |
 | `verify` reports a difference | Something else wrote the files (usually a full run) |
 
-- **A full run does not record releases yet.** After one, the next publish would compose from older records. Run `ledger: verify` first.
+- A full run records a release per shard and ends by composing the global files from the ledger. If a shard shows "Release not recorded", that shard keeps its previous entry.
 - Rollback restores what is listed, not the content of shard pages.
 - After a dry run, read `~/reference-shard-state/<environment>/<run id>/candidates/` on the runner: every new file, with diffs.
 

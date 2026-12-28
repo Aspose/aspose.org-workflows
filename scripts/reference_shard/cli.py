@@ -106,6 +106,15 @@ def read_builds(known: set[str], environment: str, langs: list[str]) -> tuple[di
     return fragments.extract(sitemaps, llms, known, environment)
 
 
+def new_releases(run: Run) -> dict:
+    """{shard: {"release", "commit", "record"}} recorded by this run's earlier jobs: one shard, or all of a full run."""
+    found = {}
+    for path in sorted((run.state / "releases").glob("*.json")):
+        value = json.loads(path.read_text(encoding="utf-8"))
+        found[value["shard"]] = value
+    return found
+
+
 def target(run: Run) -> tuple[dict, dict]:
     """(the state this run builds from, the shard releases that will be published when it is done)."""
     base = run.base()
@@ -140,6 +149,10 @@ def prune(run: Run) -> None:
         if (family, platform) != this:
             record = run.ledger.get(shard, entry["release"])
             keep |= {(lang, family, platform) for lang in record["sitemap"] if lang in langs}
+    for shard, new in ({} if run.args.rollback_to else new_releases(run)).items():
+        family, platform = shard.split("/")
+        keep = {k for k in keep if k[1:] != (family, platform)}
+        keep |= {(lang, family, platform) for lang in new["record"]["sitemap"] if lang in langs}
     removed = published.prune(CONTENT, langs, keep)
     say(f"Left out of this build: {len(removed)} folders.\n" + ", ".join(sorted({r.split('/', 1)[1] for r in removed})))
 
@@ -202,16 +215,22 @@ def shard_verify(run: Run) -> None:
 
 
 def release(run: Run) -> None:
-    """Record what was deployed. It counts only once the publish job names it in the ledger."""
+    """Record what was deployed. It counts only once a publish job names it in the ledger.
+
+    A shard run records the files it verified; a full run's shard job records what it built for that shard."""
     _, shards = read_builds(known_shards(), run.environment, run.languages())
     record = shards.get(run.shard)
     if not record or not record["sitemap"].get("en") or not record["full"]:
         raise Stop(f"the builds hold no sitemap entries or LLM text for {run.shard}")
     public = Path("public")
-    record["pages"] = {key: hashlib.sha256(plain((public / key).read_bytes())).hexdigest()[:20]
-                       for key in run.load("planned-shard.json")}
+    keys = run.load("planned-shard.json", [])
+    if not keys:
+        built = (p.relative_to(public).as_posix() for p in public.rglob("*") if p.is_file())
+        keys = sorted(k for k in built if write_scope.in_shard(k, run.shard, run.languages()))
+    record["pages"] = {key: hashlib.sha256(plain((public / key).read_bytes())).hexdigest()[:20] for key in keys}
     identifier = run.ledger.put(run.shard, record) if run.publish else ""
-    run.keep("release.json", {"shard": run.shard, "release": identifier, "record": record,
+    (run.state / "releases").mkdir(exist_ok=True)
+    run.keep("releases/%s--%s.json" % tuple(run.shard.split("/")), {"shard": run.shard, "release": identifier, "record": record,
                               "commit": os.environ.get("CONTENT_SHA", "unknown")})
     say(f"Release {identifier or '(dry run, not stored)'}: "
         f"{sum(len(e) for e in record['sitemap'].values())} sitemap entries, {len(record['full'])} LLM pages.")
@@ -223,8 +242,10 @@ def plan(run: Run) -> None:
     """Take the starting picture and name the families whose pages must be rebuilt."""
     base, releases = target(run)
     changed = {s for s in set(base["shards"]) | set(releases) if base["shards"].get(s) != releases.get(s)}
-    if run.shard and not run.args.rollback_to:
-        changed.add(run.shard)
+    if not run.args.rollback_to:
+        changed |= set(new_releases(run))
+        if run.shard:
+            changed.add(run.shard)
     run.keep("base.json", base)
     run.keep("changed.json", sorted(changed))
     listing = run.store.listing()
@@ -325,14 +346,13 @@ def publish(run: Run) -> None:
     else:
         site, _ = read_builds(known_shards(EVERY_PAGE), run.environment, langs)   # CONTENT has been pruned
 
-    records = {shard: run.ledger.get(shard, entry["release"]) for shard, entry in releases.items()
-               if rollback or shard != run.shard}
-    if run.shard and not rollback:
-        new = run.load("release.json")
-        if new["shard"] != run.shard:
-            raise Stop("the release in the state folder is for another shard")
-        records[run.shard] = new["record"]
-        releases[run.shard] = {"release": new["release"], "commit": new["commit"]}
+    new = {} if rollback else new_releases(run)
+    if run.shard and not rollback and run.shard not in new:
+        raise Stop(f"the state folder holds no release for {run.shard}")
+    records = {shard: run.ledger.get(shard, entry["release"]) for shard, entry in releases.items() if shard not in new}
+    for shard, value in new.items():
+        records[shard] = value["record"]
+        releases[shard] = {"release": value["release"], "commit": value["commit"]}
 
     composed = compose.compose(site, records, run.environment, {s: e["commit"] for s, e in releases.items()})
     listing = run.load("listing-publish.json")
@@ -379,8 +399,7 @@ def publish(run: Run) -> None:
     if rollback:
         state = run.ledger.rollback(rollback)[0]
     else:
-        state = run.ledger.commit(base, run.ledger.put(ledger.SITE, site),
-                                  {run.shard: releases[run.shard]} if run.shard else None)
+        state = run.ledger.commit(base, run.ledger.put(ledger.SITE, site), {s: releases[s] for s in new})
     say(f"Ledger committed: version {state['number']}. If a later step fails, run publish again.")
     if not differing:
         return

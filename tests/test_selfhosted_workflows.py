@@ -33,7 +33,9 @@ ONE_SHARD = "# --- one-shard run"   # selfhosted-reference only: jobs the hosted
 
 
 def full_run(text):
-    return text.split(ONE_SHARD)[0]
+    """The full run as the hosted workflow has it: without the ledger steps and job added for one-shard runs."""
+    text = text.split(ONE_SHARD)[0].split("\n  compose-full:")[0]
+    return re.sub(r"(?m)^      - name: Build the sitemap entries of this shard\n(?:(?!      - ).*\n|\n)*", "", text)
 
 
 def hugo_commands(text):
@@ -80,7 +82,7 @@ class SelfHostedWorkflows(unittest.TestCase):
     def test_one_shard_builds_use_the_full_run_flags(self):
         own = read("selfhosted-reference.aspose.org.yml")
         # the full run's use of each segment, plus the shard jobs': the shard and the site each get their own sitemap
-        for segment, uses in (("shared", 2), ("sitemap", 3), ("target", 2)):
+        for segment, uses in (("shared", 3), ("sitemap", 5), ("target", 2)):
             self.assertEqual(own.count(f'--renderSegments "{segment}"'), uses, segment)
 
     def test_full_run_jobs_are_off_for_a_shard(self):
@@ -88,6 +90,15 @@ class SelfHostedWorkflows(unittest.TestCase):
         guard = ("&& !github.event.inputs.shard && !github.event.inputs.rollback_to && "
                  "github.event.inputs.ledger == 'none'")
         self.assertEqual(own.count(guard), 2)
+
+    def test_recording_never_fails_a_full_deploy(self):
+        own = read("selfhosted-reference.aspose.org.yml")
+        shard_job = own.split("\n  deploy-content:")[1].split("\n  deploy-shared:")[0]
+        after = shard_job.split("to Ceph (staging)")[1]
+        steps = [s for s in re.split(r"(?m)^      - ", after)[1:] if "Warn that the release" not in s]
+        self.assertEqual(len(steps), 6)
+        for step in steps:
+            self.assertIn("continue-on-error: true", step, step.splitlines()[0])
 
     def test_the_shard_jobs_pin_what_they_download(self):
         jobs = read("selfhosted-reference.aspose.org.yml").split(ONE_SHARD)[1].split("\n  cleanup:")[0]

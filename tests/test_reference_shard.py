@@ -424,6 +424,28 @@ class EndToEnd(Temp):
                 self.assertIn(b"imaging/net/", after[key], key)
             self.assertEqual(sorted(ledger.Ledger(self.store).state()["shards"]), ["imaging/net"])
 
+    def test_a_full_run_records_each_shard_then_composes_from_the_ledger(self):
+        from unittest import mock
+        with mock.patch.object(cli, "check_urls"), mock.patch.object(cli, "check_content"), \
+                mock.patch.object(purge, "purge"):
+            self.step("bootstrap", publish=True, state="boot", shard="")
+            for shard in ("imaging/go", "imaging/net"):     # each matrix job builds, deploys and records
+                line = bullet(shard + "/")
+                self.checkout()
+                self.builds({"en/sitemap.xml": urlset(url(shard + "/")), "de/sitemap.xml": urlset(url("de/"))},
+                            {"llms.txt": self.root_index(line), "llms-full.txt": self.full(block(shard + "/")),
+                             "imaging/llms.txt": self.family(line),
+                             "llms-manifest.json": json.dumps({"files": [shard + ".md"]})})
+                self.build("public", {shard + "/index.html": shard})
+                self.client.add(shard + "/index.html", shard)
+                self.step("release", True, "full", shard=shard)
+            self.publish_job(True, "full", self.NEW_HOME, shard="")
+            state = ledger.Ledger(self.store).state()
+            self.assertEqual(sorted(state["shards"]), ["imaging/go", "imaging/net"])
+            self.assertNotEqual(state["shards"]["imaging/net"]["commit"], "bootstrap")
+            self.assertIn(b"imaging/go/", self.objects()["en/sitemap.xml"])
+            self.step("verify", state="check", shard="")
+
     def test_a_failed_check_after_upload_restores_the_old_files(self):
         from unittest import mock
         with mock.patch.object(cli, "check_urls"), mock.patch.object(purge, "purge"):
