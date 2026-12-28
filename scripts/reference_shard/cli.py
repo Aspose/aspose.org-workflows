@@ -10,6 +10,7 @@ purged; the candidate files and diffs land in the state folder instead.
 """
 from __future__ import annotations
 
+import http.client
 import argparse
 import difflib
 import hashlib
@@ -267,7 +268,7 @@ def status(url: str) -> int | str:
             return response.status
     except urllib.error.HTTPError as error:
         return error.code
-    except OSError as error:
+    except (OSError, http.client.HTTPException) as error:
         return type(error).__name__
 
 
@@ -283,7 +284,7 @@ def serves(item: tuple[str, bytes]) -> bool:
                 return plain(response.read()) == plain(stored)
             length = response.headers.get("Content-Length")
             return length is None or int(length) == len(stored)
-    except OSError:
+    except (OSError, http.client.HTTPException):
         return False
 
 

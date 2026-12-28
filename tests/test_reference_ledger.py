@@ -182,7 +182,9 @@ class LedgerTests(unittest.TestCase):
             if len(calls) == 1:
                 class Broken:
                     def read(self):
-                        raise ConnectionError("IncompleteRead")
+                        error = ConnectionError("IncompleteRead")
+                        error.response = None       # what botocore's streaming error carries
+                        raise error
                 return {"Body": Broken()}
             return real(**call)
 

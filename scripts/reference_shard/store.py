@@ -43,7 +43,9 @@ class S3Store:
                 # reading a body is part of the attempt: a connection that breaks halfway is retried too
                 return then(reply) if then else reply
             except Exception as error:
-                code = str(getattr(error, "response", {}).get("Error", {}).get("Code", ""))
+                # a broken stream carries response=None, a connection error has no response at all
+                response = getattr(error, "response", None) or {}
+                code = str(response.get("Error", {}).get("Code", ""))
                 if missing_ok and code in ("404", "NoSuchKey", "NotFound"):
                     return None
                 if attempt == 5:
