@@ -380,8 +380,10 @@ def publish(run: Run) -> None:
 
     files = {key: text.encode("utf-8") for key, text in composed.items()}
     files |= {key: (public / key).read_bytes() for key in write_home}
-    live = dict(zip(files, parallel(run.store.get, files)))
-    differing = {key: data for key, data in files.items() if live[key] is None or plain(live[key]) != plain(data)}
+    # A listed checksum that matches the new content needs no download (files stored uncompressed, like sitemaps).
+    unsure = [key for key, data in files.items() if listing.get(key) != hashlib.md5(data).hexdigest()]
+    live = dict(zip(unsure, parallel(run.store.get, unsure)))
+    differing = {key: files[key] for key in unsure if live[key] is None or plain(live[key]) != plain(files[key])}
     for key, data in differing.items():
         run.candidate(key, plain(data))
         if live[key] is not None and not key.endswith("sitemap.xml"):

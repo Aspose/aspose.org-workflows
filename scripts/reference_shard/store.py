@@ -36,10 +36,12 @@ class S3Store:
                               response_checksum_validation="when_required"))
         self.client, self.bucket = client, BUCKETS[environment]
 
-    def _call(self, name: str, missing_ok: bool = False, **arguments):
+    def _call(self, name: str, missing_ok: bool = False, then=None, **arguments):
         for attempt in range(1, 6):
             try:
-                return getattr(self.client, name)(Bucket=self.bucket, **arguments)
+                reply = getattr(self.client, name)(Bucket=self.bucket, **arguments)
+                # reading a body is part of the attempt: a connection that breaks halfway is retried too
+                return then(reply) if then else reply
             except Exception as error:
                 code = str(getattr(error, "response", {}).get("Error", {}).get("Code", ""))
                 if missing_ok and code in ("404", "NoSuchKey", "NotFound"):
@@ -81,8 +83,7 @@ class S3Store:
 
     def get(self, key: str) -> bytes | None:
         """The stored bytes (still compressed where stored so), or None if there is no such object."""
-        reply = self._call("get_object", missing_ok=True, Key=key)
-        return None if reply is None else reply["Body"].read()
+        return self._call("get_object", missing_ok=True, Key=key, then=lambda reply: reply["Body"].read())
 
     def public_read(self, key: str) -> bool:
         grants = self._call("get_object_acl", Key=key).get("Grants", [])

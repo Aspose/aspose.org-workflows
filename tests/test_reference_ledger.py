@@ -173,6 +173,27 @@ class LedgerTests(unittest.TestCase):
         with self.assertRaises(Stop):
             self.ledger.records(state)
 
+    def test_a_download_that_breaks_halfway_is_tried_again(self):
+        self.client.add("a.txt", "whole")
+        real, calls = self.client.get_object, []
+
+        def breaks_once(**call):
+            calls.append(1)
+            if len(calls) == 1:
+                class Broken:
+                    def read(self):
+                        raise ConnectionError("IncompleteRead")
+                return {"Body": Broken()}
+            return real(**call)
+
+        self.client.get_object = breaks_once
+        store_module = sys.modules[type(self.store).__module__]
+        sleep, store_module.time.sleep = store_module.time.sleep, lambda _: None
+        try:
+            self.assertEqual(self.store.get("a.txt"), b"whole")
+        finally:
+            store_module.time.sleep = sleep
+
     def test_an_unreadable_ledger_is_not_an_empty_one(self):
         self.publish("imaging/net")
         self.client.broken = "500"
