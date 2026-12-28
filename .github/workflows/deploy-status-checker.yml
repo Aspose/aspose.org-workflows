@@ -1,4 +1,4 @@
-name: Deploy Status Checker
+name: Deploy / Status Checker
 
 on:
   workflow_run:

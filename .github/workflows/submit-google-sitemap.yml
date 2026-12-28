@@ -1,4 +1,4 @@
-name: Submit Google Sitemap
+name: SEO / Submit Google Sitemap
 
 on:
   workflow_dispatch:

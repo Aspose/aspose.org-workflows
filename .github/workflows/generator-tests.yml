@@ -1,4 +1,4 @@
-name: llms Generator Tests
+name: Test / llms Generator Tests
 
 # PUBLIC EXECUTION. This is the reviewed template for Aspose/aspose.org-workflows/.github/workflows/generator-tests.yml.
 # The deployed copy must stay byte-identical to this file (scripts/ci/checks/check_workflow_drift.py).

@@ -1,4 +1,4 @@
-name: locale-table-parity-weekly
+name: Monitor / Locale Table Parity (weekly)
 
 on:
   schedule:

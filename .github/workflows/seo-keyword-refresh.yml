@@ -50,9 +50,9 @@
 #                     (below) make a future credential failure loud, not silent.
 #
 # To trigger manually:
-#   Aspose/aspose.org-workflows -> Actions -> SEO Schema A Keyword Refresh -> Run workflow
+#   Aspose/aspose.org-workflows -> Actions -> SEO / Schema A Keyword Refresh -> Run workflow
 
-name: SEO Schema A Keyword Refresh
+name: SEO / Schema A Keyword Refresh
 
 # Prevents two runs (e.g. a manual workflow_dispatch overlapping the weekly
 # schedule) from hammering the same free-tier Gemini key concurrently, which

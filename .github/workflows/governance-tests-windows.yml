@@ -29,7 +29,7 @@
 #
 # TRY IT: dispatch with the default ref (main), or with any branch/tag/SHA of the private repo.
 
-name: Governance Tests (Windows)
+name: Test / Governance Tests (Windows)
 
 on:
   schedule:

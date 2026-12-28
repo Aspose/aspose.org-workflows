@@ -28,7 +28,7 @@
 #   REPO_TOKEN   - PAT with repo (full) scope on Aspose/aspose.org -- PRIMARY.
 #   GH_TOKEN     - same-shaped PAT, used only as a fallback if REPO_TOKEN is unset.
 
-name: Backlink Compliance Watch (full-site regression ratchet)
+name: Monitor / Backlink Compliance Watch (full-site regression ratchet)
 
 on:
   schedule:

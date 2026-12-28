@@ -34,7 +34,7 @@
 # Required secret (already used by every migrated workflow here): REPO_TOKEN (read access to the private repo).
 # The checkout does not persist the token into the workspace.
 
-name: LLMs Output Regeneration (smoke test)
+name: Test / LLMs Output Regeneration (smoke test)
 
 on:
   schedule:

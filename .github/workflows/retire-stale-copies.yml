@@ -1,4 +1,4 @@
-name: retire-stale-copies
+name: Ops / Retire Stale Copies
 # One-off, owner-approved 2026-11-29: replace or delete old published copies that still show a package name which
 # does not exist. "scan" only reads. "apply" changes exactly the list whose digest the owner approved; the originals
 # are uploaded as an artifact before the first change. See scripts/retire_stale/retire_stale.py.

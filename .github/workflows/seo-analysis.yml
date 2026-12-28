@@ -23,9 +23,9 @@
 #                     check and a failure-notification step matching seo-keyword-refresh.yml.
 #
 # To trigger manually:
-#   Aspose/aspose.org-workflows -> Actions -> SEO Analysis Pipeline -> Run workflow
+#   Aspose/aspose.org-workflows -> Actions -> SEO / Analysis Pipeline -> Run workflow
 
-name: SEO Analysis Pipeline
+name: SEO / Analysis Pipeline
 
 on:
   schedule:

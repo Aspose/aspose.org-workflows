@@ -26,7 +26,7 @@
 # ("Isolation model") for the decision. Kept as the check to re-run if
 # container-per-job is ever adopted.
 
-name: Self-Hosted Runner Smoke Test
+name: Ops / Self-Hosted Runner Smoke Test
 
 on:
   workflow_dispatch: {}

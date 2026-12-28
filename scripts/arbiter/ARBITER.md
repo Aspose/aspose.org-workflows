@@ -641,7 +641,7 @@ Before first run:
 - [ ] `GPT_OSS_API_KEY` secret added
 - [ ] `data/` directory has `.gitignore` with `*.json` (already done)
 - [ ] At least one open PR exists on `Aspose/aspose.org` with `seo/*` branch prefix
-- [ ] Test with manual dispatch: Actions → "SEO PR Review" → Run workflow
+- [ ] Test with manual dispatch: Actions → "SEO / PR Review" → Run workflow
 - [ ] End-to-end test: Run `seo-apply.yml` with `dry_run=false` and verify `seo-review.yml` auto-triggers
 
 ---
@@ -651,7 +651,7 @@ Before first run:
 ### Quick Test (Review Only)
 
 1. Ensure an open PR exists on `Aspose/aspose.org` with branch `seo/*`
-2. Go to Actions → "SEO PR Review" → Run workflow → `max_prs: 1`
+2. Go to Actions → "SEO / PR Review" → Run workflow → `max_prs: 1`
 3. Check the PR on `Aspose/aspose.org` for the review comment
 
 ### Full Pipeline Test

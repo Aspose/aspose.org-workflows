@@ -20,9 +20,9 @@
 #                     failure-notification pattern as its 2 siblings.
 #
 # To trigger manually:
-#   Aspose/aspose.org-workflows -> Actions -> SEO Apply (Manual Gate) -> Run workflow
+#   Aspose/aspose.org-workflows -> Actions -> SEO / Apply (Manual Gate) -> Run workflow
 
-name: SEO Apply (Manual Gate)
+name: SEO / Apply (Manual Gate)
 
 on:
   workflow_dispatch:

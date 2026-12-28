@@ -23,7 +23,7 @@
 #
 # workflow_dispatch only. No schedule, no secrets, contents:read.
 
-name: Self-Hosted Host Probe
+name: Ops / Self-Hosted Host Probe
 
 on:
   workflow_dispatch: {}

@@ -42,7 +42,7 @@
 # Actions runs of Aspose/aspose.org and, for live alerts, write issues there. If it cannot, the run fails
 # loudly (exit 2) rather than reporting "0 minutes".
 
-name: Workflow Cost Telemetry
+name: Ops / Workflow Cost Telemetry
 
 on:
   schedule:
