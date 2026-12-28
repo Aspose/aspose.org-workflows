@@ -1,0 +1,115 @@
+name: Self-hosted / websites.aspose.org
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Build environment
+        type: environment
+        default: staging
+        required: true
+
+concurrency:
+  group: websites-aspose-org-${{ github.event.inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    # Manual-only twin of websites.aspose.org.yml. Storage answers only from internal networks, so the runner needs the VPN.
+    # Both environments run here. A production dispatch publishes the live site.
+    if: contains(fromJSON('["staging", "production"]'), github.event.inputs.environment)
+    runs-on: [self-hosted, Linux, gha-selfhosted-test]
+    steps:
+      # Every workflow shares one workspace on this host, and a paused reference run leaves its checkout there.
+      - name: Wipe workspace before checkout
+        shell: bash
+        run: find "${GITHUB_WORKSPACE:?}" -mindepth 1 -delete
+
+      - name: Checkout site repo
+        uses: actions/checkout@v4
+        with:
+          repository: Aspose/aspose.org
+          token: ${{ secrets.REPO_TOKEN }}
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+          # Only what this site reads. If a template or script starts reading a new folder,
+          # add it here: a missing folder can drop content without failing the build.
+          sparse-checkout: |
+            configs
+            layouts
+            static
+            assets
+            data
+            content/websites.aspose.org
+            themes/websites
+
+      - name: Setup Hugo
+        run: |
+          wget -q https://github.com/gohugoio/hugo/releases/download/v0.154.5/hugo_extended_withdeploy_0.154.5_linux-amd64.tar.gz
+          tar xf hugo_extended_withdeploy_0.154.5_linux-amd64.tar.gz
+          mkdir -p "$RUNNER_TEMP/bin" && mv hugo "$RUNNER_TEMP/bin/hugo"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/hugo" version
+
+      - name: Determine Base URL
+        shell: bash
+        run: |
+          if [[ "${{ github.event.inputs.environment }}" == "production" ]]; then
+            echo "url=https://websites.aspose.org" >> "$GITHUB_ENV"
+          else
+            echo "url=https://websites-qa.aspose.org" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build websites.aspose.org
+        run: hugo --config "./configs/websites.aspose.org.toml" -b "${{ env.url }}" --cleanDestinationDir --minify --templateMetrics --templateMetricsHints --enableGitInfo --environment "${{ github.event.inputs.environment }}"
+
+      # Ceph is the required deploy target in both environments. This step is a hard fail.
+      - name: Deploy websites.aspose.org to Ceph (production)
+        if: github.event.inputs.environment == 'production'
+        run: |
+          # A single upload timeout must not fail the deploy: the upload skips unchanged files and
+          # never deletes, so it is safe to repeat.
+          for attempt in 1 2 3; do
+            hugo deploy --config "./configs/websites.aspose.org.toml" --maxDeletes 0 --target "production_ceph" --force && break
+            if [ "$attempt" = 3 ]; then echo "::error title=Upload failed::3 attempts failed"; exit 1; fi
+            echo "::warning title=Upload retry::attempt $attempt failed, retrying in $((attempt * 30))s"
+            sleep $((attempt * 30))
+          done
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.CEPH_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CEPH_SECRET_ACCESS_KEY }}
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+
+      - name: Deploy websites.aspose.org to Ceph (staging)
+        if: github.event.inputs.environment != 'production'
+        run: |
+          # A single upload timeout must not fail the deploy: the upload skips unchanged files and
+          # never deletes, so it is safe to repeat.
+          for attempt in 1 2 3; do
+            hugo deploy --config "./configs/websites.aspose.org.toml" --maxDeletes 0 --target "staging_ceph" --force && break
+            if [ "$attempt" = 3 ]; then echo "::error title=Upload failed::3 attempts failed"; exit 1; fi
+            echo "::warning title=Upload retry::attempt $attempt failed, retrying in $((attempt * 30))s"
+            sleep $((attempt * 30))
+          done
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.CEPH_QA_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CEPH_QA_SECRET_ACCESS_KEY }}
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+
+      - name: Purge CDN cache
+        id: cdn_purge
+        continue-on-error: true
+        shell: bash
+        env:
+          BUNNY_KEY: ${{ secrets.BUNNY_NET }}
+        run: |
+          printf 'X-Api-Key: %s\n' "$BUNNY_KEY" | curl -iG -H @- --data-urlencode "url=${{ env.url }}/*" "https://api.dynabic.com/bn/purge?async=true"
+
+      - name: Warn on CDN purge failure
+        if: steps.cdn_purge.outcome == 'failure'
+        run: echo "::warning title=CDN purge failed::websites.aspose.org CDN cache purge failed — stale content may be served until TTL expires."
+
+      - name: Wipe workspace on the self-hosted host
+        if: always()
+        shell: bash
+        run: find "${GITHUB_WORKSPACE:?}" -mindepth 1 -delete

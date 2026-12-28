@@ -28,7 +28,8 @@ jobs:
             ! -name 'submit-yandex-sitemap.yml' \
             ! -name 'sitemap-indexer.yml' \
             ! -name 'gsc-query-collector.yml' \
-            ! -name '*.reusable.yml' | sort)
+            ! -name '*.reusable.yml' \
+            ! -name 'selfhosted-*' | sort)
           echo "Filtered sibling workflows found:"
           echo "$workflows"
           echo "$workflows" > workflows.txt
