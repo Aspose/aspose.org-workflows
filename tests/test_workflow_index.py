@@ -24,6 +24,12 @@ class WorkflowIndex(unittest.TestCase):
             row = f"| [{display_name(path)}](https://github.com/Aspose/aspose.org-workflows/actions/workflows/{path.name}) |"
             self.assertIn(row, index, path.name)
 
+    def test_root_readme_lists_every_name(self):
+        readme = (WORKFLOWS.parent.parent / "README.md").read_text(encoding="utf-8")
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            row = f"| {display_name(path)} | [`{path.name}`](.github/workflows/{path.name}) |"
+            self.assertIn(row, readme, path.name)
+
     def test_names_carry_their_group(self):
         for path in sorted(WORKFLOWS.glob("*.yml")):
             name, site = display_name(path), path.stem

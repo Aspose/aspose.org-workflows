@@ -6,7 +6,7 @@ Times are UTC. Run `gh` commands from a clone of this repository, or add `-R Asp
 
 ## Site deploys (GitHub-hosted)
 
-The automated pipeline uses these. `production` publishes the live site.
+The automated pipeline uses these. `production` publishes the live site. **Currently failing with `403`: storage needs the VPN. Automated deploys are paused (Change Scanner and Pipeline disabled).**
 
 | Workflow | File | What it does | Runs | Start by hand |
 |---|---|---|---|---|
