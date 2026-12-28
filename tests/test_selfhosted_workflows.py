@@ -1,0 +1,71 @@
+"""
+Checks on the manual-only selfhosted-<site>.aspose.org.yml deploy workflows.
+
+Each one is a copy of the GitHub-hosted <site>.aspose.org.yml, so these tests
+stop the two from drifting apart and keep the copies out of automated deploys.
+
+Run from repo root:
+    python -m pytest tests/test_selfhosted_workflows.py -v
+"""
+
+import fnmatch
+import re
+import unittest
+from pathlib import Path
+
+WORKFLOWS = Path(__file__).resolve().parent.parent / ".github" / "workflows"
+SITES = ["blog", "docs", "kb", "products", "reference", "releases", "websites"]
+
+
+def read(name):
+    return (WORKFLOWS / name).read_text(encoding="utf-8")
+
+
+def pair(site):
+    return read(f"{site}.aspose.org.yml"), read(f"selfhosted-{site}.aspose.org.yml")
+
+
+def concurrency_group(text):
+    return re.search(r"^concurrency:\n  group: (.+)$", text, re.M).group(1)
+
+
+def hugo_commands(text):
+    """Every `hugo --...` / `hugo deploy ...` invocation, in order."""
+    return re.findall(r"^\s*(hugo (?:--|deploy ).*)$", text, re.M)
+
+
+class SelfHostedWorkflows(unittest.TestCase):
+    def test_one_copy_per_site(self):
+        found = sorted(p.name for p in WORKFLOWS.glob("selfhosted-*.aspose.org.yml"))
+        self.assertEqual(found, [f"selfhosted-{s}.aspose.org.yml" for s in SITES])
+
+    def test_all_workflow_skips_them(self):
+        excluded = re.findall(r"! -name '([^']+)'", read("all.yml"))
+        for site in SITES:
+            name = f"selfhosted-{site}.aspose.org.yml"
+            self.assertTrue(any(fnmatch.fnmatch(name, p) for p in excluded), name)
+
+    def test_manual_only(self):
+        for site in SITES:
+            triggers = read(f"selfhosted-{site}.aspose.org.yml").split("\non:\n")[1].split("\nconcurrency:")[0]
+            self.assertEqual(re.findall(r"^  (\w+):", triggers, re.M), ["workflow_dispatch"], site)
+
+    def test_same_concurrency_group_as_hosted(self):
+        for site in SITES:
+            hosted, own = pair(site)
+            self.assertEqual(concurrency_group(own), concurrency_group(hosted), site)
+
+    def test_same_hugo_version_and_commands_as_hosted(self):
+        version = re.compile(r"hugo/releases/download/(v[\d.]+)/")
+        for site in SITES:
+            hosted, own = pair(site)
+            self.assertEqual(set(version.findall(own)), set(version.findall(hosted)), site)
+            self.assertTrue(hugo_commands(hosted), site)
+            self.assertEqual(hugo_commands(own), hugo_commands(hosted), site)
+
+    def test_status_checker_does_not_watch_them(self):
+        self.assertNotIn("Self-hosted", read("deploy-status-checker.yml"))
+
+
+if __name__ == "__main__":
+    unittest.main()

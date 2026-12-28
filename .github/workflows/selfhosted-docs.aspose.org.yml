@@ -1,0 +1,146 @@
+name: Self-hosted / docs.aspose.org
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Build environment
+        type: environment
+        default: staging
+        required: true
+
+concurrency:
+  group: docs-aspose-org-${{ github.event.inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    # Manual-only twin of docs.aspose.org.yml. Storage answers only from internal networks, so the runner needs the VPN.
+    # Both environments run here. A production dispatch publishes the live site.
+    if: contains(fromJSON('["staging", "production"]'), github.event.inputs.environment)
+    runs-on: [self-hosted, Linux, gha-selfhosted-test]
+    steps:
+      # Every workflow shares one workspace on this host, and a paused reference run leaves its checkout there.
+      - name: Wipe workspace before checkout
+        shell: bash
+        run: find "${GITHUB_WORKSPACE:?}" -mindepth 1 -delete
+
+      - name: Checkout site repo
+        uses: actions/checkout@v4
+        with:
+          repository: Aspose/aspose.org
+          token: ${{ secrets.REPO_TOKEN }}
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+          # Only what this site reads. If a template or script starts reading a new folder,
+          # add it here: a missing folder can drop content without failing the build.
+          sparse-checkout: |
+            configs
+            layouts
+            static
+            assets
+            data
+            content/docs.aspose.org
+            themes/docs
+            scripts/generator
+            scripts/pipeline/core
+
+      - name: Setup Hugo
+        run: |
+          wget -q https://github.com/gohugoio/hugo/releases/download/v0.154.5/hugo_extended_withdeploy_0.154.5_linux-amd64.tar.gz
+          tar xf hugo_extended_withdeploy_0.154.5_linux-amd64.tar.gz
+          mkdir -p "$RUNNER_TEMP/bin" && mv hugo "$RUNNER_TEMP/bin/hugo"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/hugo" version
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install llms-generator dependencies
+        run: pip install pyyaml
+
+      - name: Determine Base URL
+        shell: bash
+        run: |
+          if [[ "${{ github.event.inputs.environment }}" == "production" ]]; then
+            echo "url=https://docs.aspose.org" >> "$GITHUB_ENV"
+          else
+            echo "url=https://docs-qa.aspose.org" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build docs.aspose.org
+        run: |
+          set -o pipefail
+          hugo --config "./configs/docs.aspose.org.toml" -b "${{ env.url }}" --cleanDestinationDir --minify --templateMetrics --templateMetricsHints --enableGitInfo --environment "${{ github.event.inputs.environment }}" --printPathWarnings 2>&1 | tee hugo-build.log
+
+      - name: "Check for duplicate target paths (url:/aliases: frontmatter collision guard)"
+        run: |
+          if grep -q "Duplicate target paths" hugo-build.log; then
+            echo "::error::Hugo reported duplicate target paths -- a cross-language page collision exists (likely an explicit url: or aliases: frontmatter override). See the build log above for exact paths."
+            exit 1
+          fi
+
+      - name: Generate LLM files
+        run: |
+          python scripts/generator/llms-generator.py \
+            --input content \
+            --output llms-output \
+            --subdomain docs.aspose.org \
+            --mapping scripts/generator/mapping.json \
+            --clean-output
+
+      - name: Copy LLM files to Hugo output
+        run: cp -r llms-output/docs.aspose.org/. public/
+
+      # Ceph is the required deploy target in both environments. This step is a hard fail.
+      - name: Deploy docs.aspose.org to Ceph (production)
+        if: github.event.inputs.environment == 'production'
+        run: |
+          # A single upload timeout must not fail the deploy: the upload skips unchanged files and
+          # never deletes, so it is safe to repeat.
+          for attempt in 1 2 3; do
+            hugo deploy --config "./configs/docs.aspose.org.toml" --target "production_ceph" --force --maxDeletes 0 && break
+            if [ "$attempt" = 3 ]; then echo "::error title=Upload failed::3 attempts failed"; exit 1; fi
+            echo "::warning title=Upload retry::attempt $attempt failed, retrying in $((attempt * 30))s"
+            sleep $((attempt * 30))
+          done
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.CEPH_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CEPH_SECRET_ACCESS_KEY }}
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+
+      - name: Deploy docs.aspose.org to Ceph (staging)
+        if: github.event.inputs.environment != 'production'
+        run: |
+          # A single upload timeout must not fail the deploy: the upload skips unchanged files and
+          # never deletes, so it is safe to repeat.
+          for attempt in 1 2 3; do
+            hugo deploy --config "./configs/docs.aspose.org.toml" --target "staging_ceph" --force --maxDeletes 0 && break
+            if [ "$attempt" = 3 ]; then echo "::error title=Upload failed::3 attempts failed"; exit 1; fi
+            echo "::warning title=Upload retry::attempt $attempt failed, retrying in $((attempt * 30))s"
+            sleep $((attempt * 30))
+          done
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.CEPH_QA_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CEPH_QA_SECRET_ACCESS_KEY }}
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+
+      - name: Purge CDN cache
+        id: cdn_purge
+        continue-on-error: true
+        shell: bash
+        env:
+          BUNNY_KEY: ${{ secrets.BUNNY_NET }}
+        run: |
+          printf 'X-Api-Key: %s\n' "$BUNNY_KEY" | curl -iG -H @- --data-urlencode "url=${{ env.url }}/*" "https://api.dynabic.com/bn/purge?async=true"
+
+      - name: Warn on CDN purge failure
+        if: steps.cdn_purge.outcome == 'failure'
+        run: echo "::warning title=CDN purge failed::docs.aspose.org CDN cache purge failed — stale content may be served until TTL expires."
+
+      - name: Wipe workspace on the self-hosted host
+        if: always()
+        shell: bash
+        run: find "${GITHUB_WORKSPACE:?}" -mindepth 1 -delete
