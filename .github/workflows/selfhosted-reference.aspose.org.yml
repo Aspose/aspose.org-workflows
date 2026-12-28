@@ -7,12 +7,29 @@ on:
         type: environment
         default: staging
         required: true
+      shard:
+        description: "family/platform to deploy on its own. Empty = full run of every shard"
+        type: string
+        default: ""
+      publish:
+        description: "One-shard run only: write to storage. Unticked = dry run that writes nothing"
+        type: boolean
+        default: false
+      restore_run:
+        description: "Run id of a published one-shard run whose home, sitemap and LLM files should be put back"
+        type: string
+        default: ""
 
 # Two concurrent dispatches would interleave uploads into the shared bucket
 # (last-writer-wins per key). Queue runs per environment instead.
 # Manual-only twin of reference.aspose.org.yml. Storage answers only from internal networks, so every job runs on one runner
 # (needs the VPN), one job at a time. A production dispatch publishes the live site. The workspace is kept between jobs so that static
 # files download once, and wiped by the cleanup job.
+#
+# With `shard` set, the jobs after the "one-shard run" marker deploy that shard only, then merge it into the home
+# pages, sitemaps and LLM files. They never rebuild those files over the live ones: see scripts/reference_shard/.
+# What they listed, would write and saved for restore stays in ~/reference-shard-state/<environment>/<run id> on the
+# runner, not in artifacts, because this repository is public.
 concurrency:
   group: reference-aspose-org-${{ github.event.inputs.environment }}
   cancel-in-progress: false
@@ -20,7 +37,7 @@ concurrency:
 jobs:
   discover:
     name: "discover shards"
-    if: contains(fromJSON('["staging", "production"]'), github.event.inputs.environment)
+    if: contains(fromJSON('["staging", "production"]'), github.event.inputs.environment) && !github.event.inputs.shard && !github.event.inputs.restore_run
     runs-on: [self-hosted, Linux, gha-selfhosted-test]
     outputs:
       matrix: ${{ steps.gen.outputs.matrix }}
@@ -268,7 +285,7 @@ jobs:
 
   deploy-shared:
     name: "deploy / shared (home + 404 + llms)"
-    if: contains(fromJSON('["staging", "production"]'), github.event.inputs.environment)
+    if: contains(fromJSON('["staging", "production"]'), github.event.inputs.environment) && !github.event.inputs.shard && !github.event.inputs.restore_run
     runs-on: [self-hosted, Linux, gha-selfhosted-test]
     timeout-minutes: 180
     steps:
@@ -590,9 +607,675 @@ jobs:
         if: steps.cdn_purge.outcome == 'failure'
         run: echo "::warning title=CDN purge failed::reference.aspose.org CDN cache purge failed"
 
+  # --- one-shard run ----------------------------------------------------------------------------------------------
+  # Every job below needs the one before it, so a failure or a cancel skips all later writes.
+
+  resolve:
+    name: "one shard / resolve ${{ github.event.inputs.shard }}"
+    if: contains(fromJSON('["staging", "production"]'), github.event.inputs.environment) && github.event.inputs.shard != '' && github.event.inputs.restore_run == ''
+    runs-on: [self-hosted, Linux, gha-selfhosted-test]
+    timeout-minutes: 120
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+    env:
+      ENVIRONMENT: ${{ github.event.inputs.environment }}
+      SHARD: ${{ github.event.inputs.shard }}
+      PUBLISH: ${{ github.event.inputs.publish }}
+      BASE_URL: ${{ github.event.inputs.environment == 'production' && 'https://reference.aspose.org' || 'https://reference-qa.aspose.org' }}
+      AWS_ACCESS_KEY_ID: ${{ github.event.inputs.environment == 'production' && secrets.CEPH_ACCESS_KEY_ID || secrets.CEPH_QA_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ github.event.inputs.environment == 'production' && secrets.CEPH_SECRET_ACCESS_KEY || secrets.CEPH_QA_SECRET_ACCESS_KEY }}
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+      BUNNY_KEY: ${{ secrets.BUNNY_NET }}
+    steps:
+      - name: Reset sparse patterns left by the previous job
+        shell: bash
+        run: |
+          if [ -d .git ]; then
+            git config --unset core.sparseCheckoutCone || true
+            mkdir -p .git/info && printf 'configs\n' > .git/info/sparse-checkout
+          fi
+
+      - name: Checkout site repo (sparse)
+        uses: actions/checkout@v4
+        with:
+          repository: Aspose/aspose.org
+          token: ${{ secrets.REPO_TOKEN }}
+          persist-credentials: false
+          fetch-depth: 1
+          filter: blob:none
+          sparse-checkout: |
+            configs
+            content/reference.aspose.org/en
+          sparse-checkout-cone-mode: false
+
+      - name: Checkout the one-shard scripts
+        uses: actions/checkout@v4
+        with:
+          path: _wf
+          persist-credentials: false
+          sparse-checkout: scripts/reference_shard
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install boto3 pyyaml
+
+      - name: Record the content commit every later job uses
+        id: sha
+        shell: bash
+        run: |
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          find "$HOME/reference-shard-state" -mindepth 2 -maxdepth 2 -type d -mtime +30 -exec rm -rf {} + 2>/dev/null || true
+
+      - name: Check the shard name and list storage
+        shell: bash
+        run: |
+          python -I _wf/scripts/reference_shard/cli.py resolve --environment "$ENVIRONMENT" \
+            --state "$HOME/reference-shard-state/$ENVIRONMENT/$GITHUB_RUN_ID" $([ "$PUBLISH" = true ] && echo --publish)
+
+  one-shard:
+    name: "one shard / build and upload"
+    needs: resolve
+    runs-on: [self-hosted, Linux, gha-selfhosted-test]
+    timeout-minutes: 120
+    env:
+      ENVIRONMENT: ${{ github.event.inputs.environment }}
+      SHARD: ${{ github.event.inputs.shard }}
+      PUBLISH: ${{ github.event.inputs.publish }}
+      BASE_URL: ${{ github.event.inputs.environment == 'production' && 'https://reference.aspose.org' || 'https://reference-qa.aspose.org' }}
+      AWS_ACCESS_KEY_ID: ${{ github.event.inputs.environment == 'production' && secrets.CEPH_ACCESS_KEY_ID || secrets.CEPH_QA_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ github.event.inputs.environment == 'production' && secrets.CEPH_SECRET_ACCESS_KEY || secrets.CEPH_QA_SECRET_ACCESS_KEY }}
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+      BUNNY_KEY: ${{ secrets.BUNNY_NET }}
+    steps:
+      - name: Reset sparse patterns left by the previous job
+        shell: bash
+        run: |
+          if [ -d .git ]; then
+            git config --unset core.sparseCheckoutCone || true
+            mkdir -p .git/info && printf 'configs\n' > .git/info/sparse-checkout
+          fi
+
+      - name: Split the shard name
+        id: names
+        shell: bash
+        run: |
+          [[ "$SHARD" =~ ^[a-z0-9-]+/[a-z0-9-]+$ ]] || exit 1
+          echo "family=${SHARD%/*}" >> "$GITHUB_OUTPUT"
+          echo "shard=$SHARD" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout site repo (sparse)
+        uses: actions/checkout@v4
+        with:
+          repository: Aspose/aspose.org
+          token: ${{ secrets.REPO_TOKEN }}
+          persist-credentials: false
+          ref: ${{ needs.resolve.outputs.sha }}
+          fetch-depth: 1
+          filter: blob:none
+          sparse-checkout: |
+            configs
+            layouts
+            themes/docs
+            assets
+            static
+            data
+            i18n
+            content/reference.aspose.org/*/*/_index.md
+            content/reference.aspose.org/*/*/*/_index.md
+            content/reference.aspose.org/*/${{ steps.names.outputs.family }}/_index*.md
+            content/reference.aspose.org/*/${{ steps.names.outputs.shard }}
+          sparse-checkout-cone-mode: false
+
+      - name: Checkout the one-shard scripts
+        uses: actions/checkout@v4
+        with:
+          path: _wf
+          persist-credentials: false
+          sparse-checkout: scripts/reference_shard
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install boto3 pyyaml
+
+      - name: Setup Hugo
+        run: |
+          wget -q https://github.com/gohugoio/hugo/releases/download/v0.154.5/hugo_extended_withdeploy_0.154.5_linux-amd64.tar.gz
+          tar xf hugo_extended_withdeploy_0.154.5_linux-amd64.tar.gz
+          mkdir -p "$RUNNER_TEMP/bin" && mv hugo "$RUNNER_TEMP/bin/hugo"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/hugo" version
+
+      - name: Leave unpublished platforms out of the pages
+        shell: bash
+        run: |
+          python -I _wf/scripts/reference_shard/cli.py prune --environment "$ENVIRONMENT" \
+            --state "$HOME/reference-shard-state/$ENVIRONMENT/$GITHUB_RUN_ID" $([ "$PUBLISH" = true ] && echo --publish)
+
+      - name: Synthesize shard segment config
+        shell: bash
+        # The family page is left to the home job: nothing that lists the shard is public before the shard is checked.
+        run: |
+          set -euo pipefail
+          cp configs/reference.aspose.org.toml "$RUNNER_TEMP/job.toml"
+          printf '\n[[segments.target.includes]]\n  path = "{/%s,/%s/**}"\n' "$SHARD" "$SHARD" >> "$RUNNER_TEMP/job.toml"
+          hugo config --config "$RUNNER_TEMP/job.toml" --format json \
+            | jq -e '.segments.target.includes[0].path' >/dev/null \
+            || { echo "::error::segments.target missing after synthesis"; exit 1; }
+
+      - name: Build the shard (all locales, bounded retry)
+        env:
+          HUGO_ENABLEGITINFO: "false"
+        shell: bash
+        run: |
+          set -uo pipefail
+          for attempt in 1 2; do
+            if hugo --config "$RUNNER_TEMP/job.toml" \
+                 --renderSegments "target" \
+                 -b "$BASE_URL" \
+                 --cleanDestinationDir --minify \
+                 --environment "$ENVIRONMENT"; then
+              exit 0
+            fi
+            echo "::warning title=Build retry::attempt $attempt failed for $SHARD"
+            rm -rf public
+          done
+          exit 1
+
+      - name: Isolation guard (Hugo fails open on segment mistakes -- never deploy a leak)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rendered=$(find public -name 'index.html' | wc -l)
+          if [ "$rendered" -lt 2 ] || [ "$rendered" -gt 40000 ]; then
+            echo "::error title=Unexpected build::$rendered pages rendered for $SHARD"; exit 1
+          fi
+          if find public -name 'sitemap*.xml' | grep -q .; then
+            echo "::error title=Aggregate leak::shard job emitted sitemap files"; exit 1
+          fi
+
+      - name: Checkout English reference content for the LLM files (separate tree)
+        uses: actions/checkout@v4
+        with:
+          repository: Aspose/aspose.org
+          token: ${{ secrets.REPO_TOKEN }}
+          persist-credentials: false
+          ref: ${{ needs.resolve.outputs.sha }}
+          path: llms-src
+          fetch-depth: 1
+          filter: blob:none
+          sparse-checkout: |
+            scripts/generator
+            scripts/pipeline/core
+            data
+            content/reference.aspose.org/en/_index.md
+            content/reference.aspose.org/en/*/_index.md
+            content/reference.aspose.org/en/*/*/_index.md
+            content/reference.aspose.org/en/ai-agents.md
+            content/reference.aspose.org/en/${{ steps.names.outputs.shard }}
+          sparse-checkout-cone-mode: false
+
+      - name: Generate LLM files
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd llms-src
+          # ST-329 (parked): pdf/java class pages have no HTML page, so they stay out of the LLM files
+          if [ -d content/reference.aspose.org/en/pdf/java ]; then
+            find content/reference.aspose.org/en/pdf/java -maxdepth 1 -type f -name '*.md' ! -name '_index.md' -delete
+          fi
+          python3 scripts/generator/llms-generator.py \
+            --input content \
+            --output ../llms-output \
+            --subdomain reference.aspose.org \
+            --mapping scripts/generator/mapping.json \
+            --mode hierarchical \
+            --clean-output
+
+      - name: Add the Markdown copies and apply the write list
+        shell: bash
+        run: |
+          python -I _wf/scripts/reference_shard/cli.py shard-prepare --environment "$ENVIRONMENT" \
+            --state "$HOME/reference-shard-state/$ENVIRONMENT/$GITHUB_RUN_ID" $([ "$PUBLISH" = true ] && echo --publish)
+
+      - name: Mark the shard as incomplete
+        shell: bash
+        run: |
+          python -I _wf/scripts/reference_shard/cli.py marker --environment "$ENVIRONMENT" \
+            --state "$HOME/reference-shard-state/$ENVIRONMENT/$GITHUB_RUN_ID" $([ "$PUBLISH" = true ] && echo --publish)
+
+      - name: Upload the shard
+        if: github.event.inputs.publish == 'true'
+        shell: bash
+        # No --force: only changed files. --maxDeletes 0: nothing is ever deleted.
+        run: |
+          for attempt in 1 2 3; do
+            hugo deploy --config "$RUNNER_TEMP/job.toml" \
+                        --target "${ENVIRONMENT}_ceph" \
+                        --maxDeletes 0 && break
+            if [ "$attempt" = 3 ]; then echo "::error title=Upload failed::3 attempts failed"; exit 1; fi
+            echo "::warning title=Upload retry::attempt $attempt failed, retrying in $((attempt * 30))s"
+            sleep $((attempt * 30))
+          done
+
+      - name: Check the shard is live
+        shell: bash
+        run: |
+          python -I _wf/scripts/reference_shard/cli.py shard-verify --environment "$ENVIRONMENT" \
+            --state "$HOME/reference-shard-state/$ENVIRONMENT/$GITHUB_RUN_ID" $([ "$PUBLISH" = true ] && echo --publish)
+
+  one-home:
+    name: "one shard / home pages"
+    needs: [resolve, one-shard]
+    runs-on: [self-hosted, Linux, gha-selfhosted-test]
+    timeout-minutes: 120
+    env:
+      ENVIRONMENT: ${{ github.event.inputs.environment }}
+      SHARD: ${{ github.event.inputs.shard }}
+      PUBLISH: ${{ github.event.inputs.publish }}
+      BASE_URL: ${{ github.event.inputs.environment == 'production' && 'https://reference.aspose.org' || 'https://reference-qa.aspose.org' }}
+      AWS_ACCESS_KEY_ID: ${{ github.event.inputs.environment == 'production' && secrets.CEPH_ACCESS_KEY_ID || secrets.CEPH_QA_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ github.event.inputs.environment == 'production' && secrets.CEPH_SECRET_ACCESS_KEY || secrets.CEPH_QA_SECRET_ACCESS_KEY }}
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+      BUNNY_KEY: ${{ secrets.BUNNY_NET }}
+    steps:
+      - name: Reset sparse patterns left by the previous job
+        shell: bash
+        run: |
+          if [ -d .git ]; then
+            git config --unset core.sparseCheckoutCone || true
+            mkdir -p .git/info && printf 'configs\n' > .git/info/sparse-checkout
+          fi
+
+      - name: Checkout site repo (sparse)
+        uses: actions/checkout@v4
+        with:
+          repository: Aspose/aspose.org
+          token: ${{ secrets.REPO_TOKEN }}
+          persist-credentials: false
+          ref: ${{ needs.resolve.outputs.sha }}
+          fetch-depth: 1
+          filter: blob:none
+          sparse-checkout: |
+            configs
+            layouts
+            themes/docs
+            assets
+            static
+            data
+            i18n
+            content/reference.aspose.org/*/_index.md
+            content/reference.aspose.org/*/*/_index.md
+            content/reference.aspose.org/*/*/*/_index.md
+            content/reference.aspose.org/en/ai-agents.md
+          sparse-checkout-cone-mode: false
+
+      - name: Checkout the one-shard scripts
+        uses: actions/checkout@v4
+        with:
+          path: _wf
+          persist-credentials: false
+          sparse-checkout: scripts/reference_shard
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install boto3 pyyaml
+
+      - name: Setup Hugo
+        run: |
+          wget -q https://github.com/gohugoio/hugo/releases/download/v0.154.5/hugo_extended_withdeploy_0.154.5_linux-amd64.tar.gz
+          tar xf hugo_extended_withdeploy_0.154.5_linux-amd64.tar.gz
+          mkdir -p "$RUNNER_TEMP/bin" && mv hugo "$RUNNER_TEMP/bin/hugo"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/hugo" version
+
+      - name: Leave unpublished platforms out of the pages
+        shell: bash
+        run: |
+          python -I _wf/scripts/reference_shard/cli.py prune --environment "$ENVIRONMENT" \
+            --state "$HOME/reference-shard-state/$ENVIRONMENT/$GITHUB_RUN_ID" $([ "$PUBLISH" = true ] && echo --publish)
+
+      - name: Build home, 404, ai-agents and the family page (all languages)
+        env:
+          HUGO_ENABLEGITINFO: "false"
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '\n[[segments.shared.includes]]\n  path = "/%s"\n' "${SHARD%/*}" >> configs/reference.aspose.org.toml
+          hugo --config "./configs/reference.aspose.org.toml" \
+               --renderSegments "shared" \
+               -b "$BASE_URL" \
+               --cleanDestinationDir --minify \
+               --environment "$ENVIRONMENT"
+
+      - name: Check the home pages, upload, purge and check every link
+        shell: bash
+        run: |
+          python -I _wf/scripts/reference_shard/cli.py home --environment "$ENVIRONMENT" \
+            --state "$HOME/reference-shard-state/$ENVIRONMENT/$GITHUB_RUN_ID" $([ "$PUBLISH" = true ] && echo --publish)
+
+  one-sitemap:
+    name: "one shard / sitemap (whole site)"
+    needs: [resolve, one-home]
+    runs-on: [self-hosted, Linux, gha-selfhosted-test]
+    timeout-minutes: 120
+    env:
+      ENVIRONMENT: ${{ github.event.inputs.environment }}
+      SHARD: ${{ github.event.inputs.shard }}
+      PUBLISH: ${{ github.event.inputs.publish }}
+      BASE_URL: ${{ github.event.inputs.environment == 'production' && 'https://reference.aspose.org' || 'https://reference-qa.aspose.org' }}
+      AWS_ACCESS_KEY_ID: ${{ github.event.inputs.environment == 'production' && secrets.CEPH_ACCESS_KEY_ID || secrets.CEPH_QA_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ github.event.inputs.environment == 'production' && secrets.CEPH_SECRET_ACCESS_KEY || secrets.CEPH_QA_SECRET_ACCESS_KEY }}
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+      BUNNY_KEY: ${{ secrets.BUNNY_NET }}
+    steps:
+      - name: Reset sparse patterns left by the previous job
+        shell: bash
+        run: |
+          if [ -d .git ]; then
+            git config --unset core.sparseCheckoutCone || true
+            mkdir -p .git/info && printf 'configs\n' > .git/info/sparse-checkout
+          fi
+
+      - name: Checkout site repo (sparse)
+        uses: actions/checkout@v4
+        with:
+          repository: Aspose/aspose.org
+          token: ${{ secrets.REPO_TOKEN }}
+          persist-credentials: false
+          ref: ${{ needs.resolve.outputs.sha }}
+          fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: |
+            configs
+            layouts
+            themes/docs
+            assets
+            static
+            data
+            i18n
+            content/reference.aspose.org
+          sparse-checkout-cone-mode: false
+
+      - name: Checkout the one-shard scripts
+        uses: actions/checkout@v4
+        with:
+          path: _wf
+          persist-credentials: false
+          sparse-checkout: scripts/reference_shard
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install boto3 pyyaml
+
+      - name: Setup Hugo
+        run: |
+          wget -q https://github.com/gohugoio/hugo/releases/download/v0.154.5/hugo_extended_withdeploy_0.154.5_linux-amd64.tar.gz
+          tar xf hugo_extended_withdeploy_0.154.5_linux-amd64.tar.gz
+          mkdir -p "$RUNNER_TEMP/bin" && mv hugo "$RUNNER_TEMP/bin/hugo"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/hugo" version
+
+      - name: Build sitemaps (all content, no HTML)
+        env:
+          HUGO_PARAMS_SEARCH_ENABLE: "false"
+          HUGO_NUMWORKERMULTIPLIER: "1"
+        shell: bash
+        run: |
+          hugo --config "./configs/reference.aspose.org.toml" \
+               --renderSegments "sitemap" \
+               -b "$BASE_URL" \
+               --cleanDestinationDir --minify \
+               --environment "$ENVIRONMENT"
+          if find public -name 'index.html' | grep -q .; then
+            echo "::error::sitemap job rendered HTML (segment leak)"; exit 1
+          fi
+
+      - name: Merge into the live sitemaps, check completeness, upload, purge
+        shell: bash
+        run: |
+          python -I _wf/scripts/reference_shard/cli.py sitemap --environment "$ENVIRONMENT" \
+            --state "$HOME/reference-shard-state/$ENVIRONMENT/$GITHUB_RUN_ID" $([ "$PUBLISH" = true ] && echo --publish)
+
+  one-llms:
+    name: "one shard / LLM files"
+    needs: [resolve, one-sitemap]
+    runs-on: [self-hosted, Linux, gha-selfhosted-test]
+    timeout-minutes: 120
+    env:
+      ENVIRONMENT: ${{ github.event.inputs.environment }}
+      SHARD: ${{ github.event.inputs.shard }}
+      PUBLISH: ${{ github.event.inputs.publish }}
+      BASE_URL: ${{ github.event.inputs.environment == 'production' && 'https://reference.aspose.org' || 'https://reference-qa.aspose.org' }}
+      AWS_ACCESS_KEY_ID: ${{ github.event.inputs.environment == 'production' && secrets.CEPH_ACCESS_KEY_ID || secrets.CEPH_QA_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ github.event.inputs.environment == 'production' && secrets.CEPH_SECRET_ACCESS_KEY || secrets.CEPH_QA_SECRET_ACCESS_KEY }}
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+      BUNNY_KEY: ${{ secrets.BUNNY_NET }}
+    steps:
+      - name: Reset sparse patterns left by the previous job
+        shell: bash
+        run: |
+          if [ -d .git ]; then
+            git config --unset core.sparseCheckoutCone || true
+            mkdir -p .git/info && printf 'configs\n' > .git/info/sparse-checkout
+          fi
+
+      - name: Checkout site repo (sparse)
+        uses: actions/checkout@v4
+        with:
+          repository: Aspose/aspose.org
+          token: ${{ secrets.REPO_TOKEN }}
+          persist-credentials: false
+          ref: ${{ needs.resolve.outputs.sha }}
+          fetch-depth: 1
+          filter: blob:none
+          sparse-checkout: |
+            configs
+            content/reference.aspose.org/en/*/*/_index.md
+          sparse-checkout-cone-mode: false
+
+      - name: Checkout the one-shard scripts
+        uses: actions/checkout@v4
+        with:
+          path: _wf
+          persist-credentials: false
+          sparse-checkout: scripts/reference_shard
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install boto3 pyyaml
+
+      - name: Checkout English reference content for the LLM files (separate tree)
+        uses: actions/checkout@v4
+        with:
+          repository: Aspose/aspose.org
+          token: ${{ secrets.REPO_TOKEN }}
+          persist-credentials: false
+          ref: ${{ needs.resolve.outputs.sha }}
+          path: llms-src
+          fetch-depth: 1
+          filter: blob:none
+          sparse-checkout: |
+            scripts/generator
+            scripts/pipeline/core
+            data
+            content/reference.aspose.org/en/_index.md
+            content/reference.aspose.org/en/*/_index.md
+            content/reference.aspose.org/en/*/*/_index.md
+            content/reference.aspose.org/en/ai-agents.md
+            content/reference.aspose.org/en/*/*/*.md
+            content/reference.aspose.org/en/*/*/*/*.md
+          sparse-checkout-cone-mode: false
+
+      - name: Generate LLM files
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd llms-src
+          # ST-329 (parked): pdf/java class pages have no HTML page, so they stay out of the LLM files
+          if [ -d content/reference.aspose.org/en/pdf/java ]; then
+            find content/reference.aspose.org/en/pdf/java -maxdepth 1 -type f -name '*.md' ! -name '_index.md' -delete
+          fi
+          python3 scripts/generator/llms-generator.py \
+            --input content \
+            --output ../llms-output \
+            --subdomain reference.aspose.org \
+            --mapping scripts/generator/mapping.json \
+            --mode hierarchical \
+            --clean-output
+
+      - name: Merge into the live LLM files, upload, purge
+        shell: bash
+        run: |
+          python -I _wf/scripts/reference_shard/cli.py llms --environment "$ENVIRONMENT" \
+            --state "$HOME/reference-shard-state/$ENVIRONMENT/$GITHUB_RUN_ID" $([ "$PUBLISH" = true ] && echo --publish)
+
+  one-audit:
+    name: "one shard / audit (read only)"
+    needs: [resolve, one-shard, one-home, one-sitemap, one-llms]
+    if: always() && needs.resolve.result == 'success'
+    runs-on: [self-hosted, Linux, gha-selfhosted-test]
+    timeout-minutes: 120
+    env:
+      ENVIRONMENT: ${{ github.event.inputs.environment }}
+      SHARD: ${{ github.event.inputs.shard }}
+      PUBLISH: ${{ github.event.inputs.publish }}
+      BASE_URL: ${{ github.event.inputs.environment == 'production' && 'https://reference.aspose.org' || 'https://reference-qa.aspose.org' }}
+      AWS_ACCESS_KEY_ID: ${{ github.event.inputs.environment == 'production' && secrets.CEPH_ACCESS_KEY_ID || secrets.CEPH_QA_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ github.event.inputs.environment == 'production' && secrets.CEPH_SECRET_ACCESS_KEY || secrets.CEPH_QA_SECRET_ACCESS_KEY }}
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+      BUNNY_KEY: ${{ secrets.BUNNY_NET }}
+    steps:
+      - name: Reset sparse patterns left by the previous job
+        shell: bash
+        run: |
+          if [ -d .git ]; then
+            git config --unset core.sparseCheckoutCone || true
+            mkdir -p .git/info && printf 'configs\n' > .git/info/sparse-checkout
+          fi
+
+      - name: Checkout site repo (sparse)
+        uses: actions/checkout@v4
+        with:
+          repository: Aspose/aspose.org
+          token: ${{ secrets.REPO_TOKEN }}
+          persist-credentials: false
+          ref: ${{ needs.resolve.outputs.sha }}
+          fetch-depth: 1
+          filter: blob:none
+          sparse-checkout: |
+            configs
+          sparse-checkout-cone-mode: false
+
+      - name: Checkout the one-shard scripts
+        uses: actions/checkout@v4
+        with:
+          path: _wf
+          persist-credentials: false
+          sparse-checkout: scripts/reference_shard
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install boto3 pyyaml
+
+      - name: Check nothing outside the write list changed
+        shell: bash
+        run: |
+          python -I _wf/scripts/reference_shard/cli.py audit --environment "$ENVIRONMENT" \
+            --state "$HOME/reference-shard-state/$ENVIRONMENT/$GITHUB_RUN_ID" $([ "$PUBLISH" = true ] && echo --publish)
+
+  restore:
+    name: "one shard / restore run ${{ github.event.inputs.restore_run }}"
+    if: contains(fromJSON('["staging", "production"]'), github.event.inputs.environment) && github.event.inputs.restore_run != ''
+    runs-on: [self-hosted, Linux, gha-selfhosted-test]
+    timeout-minutes: 120
+    env:
+      ENVIRONMENT: ${{ github.event.inputs.environment }}
+      SHARD: ${{ github.event.inputs.shard }}
+      PUBLISH: ${{ github.event.inputs.publish }}
+      BASE_URL: ${{ github.event.inputs.environment == 'production' && 'https://reference.aspose.org' || 'https://reference-qa.aspose.org' }}
+      AWS_ACCESS_KEY_ID: ${{ github.event.inputs.environment == 'production' && secrets.CEPH_ACCESS_KEY_ID || secrets.CEPH_QA_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ github.event.inputs.environment == 'production' && secrets.CEPH_SECRET_ACCESS_KEY || secrets.CEPH_QA_SECRET_ACCESS_KEY }}
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+      BUNNY_KEY: ${{ secrets.BUNNY_NET }}
+    steps:
+      - name: Reset sparse patterns left by the previous job
+        shell: bash
+        run: |
+          if [ -d .git ]; then
+            git config --unset core.sparseCheckoutCone || true
+            mkdir -p .git/info && printf 'configs\n' > .git/info/sparse-checkout
+          fi
+
+      - name: Checkout site repo (sparse)
+        uses: actions/checkout@v4
+        with:
+          repository: Aspose/aspose.org
+          token: ${{ secrets.REPO_TOKEN }}
+          persist-credentials: false
+          fetch-depth: 1
+          filter: blob:none
+          sparse-checkout: |
+            configs
+          sparse-checkout-cone-mode: false
+
+      - name: Checkout the one-shard scripts
+        uses: actions/checkout@v4
+        with:
+          path: _wf
+          persist-credentials: false
+          sparse-checkout: scripts/reference_shard
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install boto3 pyyaml
+
+      - name: Put back the saved home, sitemap and LLM files
+        shell: bash
+        env:
+          RESTORE_RUN: ${{ github.event.inputs.restore_run }}
+        run: |
+          [[ "$RESTORE_RUN" =~ ^[0-9]+$ ]] || { echo "::error::restore_run must be a run id"; exit 1; }
+          python -I _wf/scripts/reference_shard/cli.py restore --environment "$ENVIRONMENT" \
+            --state "$HOME/reference-shard-state/$ENVIRONMENT/$RESTORE_RUN"
+
   cleanup:
     name: wipe workspace
-    needs: [discover, deploy-content, deploy-shared, deploy-sitemap, purge-cdn]
+    needs: [discover, deploy-content, deploy-shared, deploy-sitemap, purge-cdn, resolve, one-shard, one-home, one-sitemap, one-llms, one-audit, restore]
     if: ${{ always() && contains(fromJSON('["staging", "production"]'), github.event.inputs.environment) }}
     runs-on: [self-hosted, Linux, gha-selfhosted-test]
     steps:

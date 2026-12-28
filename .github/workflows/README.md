@@ -33,6 +33,21 @@ Manual only. Read the cautions below before starting one.
 | [Self-hosted / releases.aspose.org](https://github.com/Aspose/aspose.org-workflows/actions/workflows/selfhosted-releases.aspose.org.yml) | `selfhosted-releases.aspose.org.yml` | Build and deploy releases.aspose.org from a sparse checkout | Manual | `gh workflow run selfhosted-releases.aspose.org.yml -f environment=staging` |
 | [Self-hosted / websites.aspose.org](https://github.com/Aspose/aspose.org-workflows/actions/workflows/selfhosted-websites.aspose.org.yml) | `selfhosted-websites.aspose.org.yml` | Build and deploy websites.aspose.org from a sparse checkout | Manual | `gh workflow run selfhosted-websites.aspose.org.yml -f environment=staging` |
 
+### One shard of reference.aspose.org
+
+Deploys one `family/platform`, then merges it into the home pages, sitemaps and LLM files. Nothing is deleted, and those files are never rebuilt over the live ones.
+
+```
+gh workflow run selfhosted-reference.aspose.org.yml -f environment=staging -f shard=imaging/go                   # dry run: writes nothing
+gh workflow run selfhosted-reference.aspose.org.yml -f environment=staging -f shard=imaging/go -f publish=true   # publish
+gh workflow run selfhosted-reference.aspose.org.yml -f environment=staging -f restore_run=<run id>              # put the saved files back
+```
+
+- Run state stays on the runner, in `~/reference-shard-state/<environment>/<run id>/`, for 30 days: `candidates/` (new files and LLM diffs, to read after a dry run) and `snapshot-*/` (what `restore_run` puts back).
+- `restore_run` restores home, 404, ai-agents, family pages, sitemaps and LLM files. It does not roll back shard pages.
+- A later full run rebuilds the sitemaps and LLM files from the whole repository, unpublished platforms included.
+- A dry run of a new platform still lists storage and builds the sitemaps, so it takes a good part of the time of a real run.
+
 ## Deploy
 
 | Workflow | File | What it does | Runs | Start by hand |

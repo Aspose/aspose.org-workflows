@@ -29,9 +29,16 @@ def concurrency_group(text):
     return re.search(r"^concurrency:\n  group: (.+)$", text, re.M).group(1)
 
 
+ONE_SHARD = "# --- one-shard run"   # selfhosted-reference only: jobs the hosted workflow has no twin of
+
+
+def full_run(text):
+    return text.split(ONE_SHARD)[0]
+
+
 def hugo_commands(text):
-    """Every `hugo --...` / `hugo deploy ...` invocation, in order."""
-    return re.findall(r"^\s*(hugo (?:--|deploy ).*)$", text, re.M)
+    """Every `hugo --...` / `hugo deploy ...` invocation of the full run, in order."""
+    return re.findall(r"^\s*(hugo (?:--|deploy ).*)$", full_run(text), re.M)
 
 
 class SelfHostedWorkflows(unittest.TestCase):
@@ -62,6 +69,22 @@ class SelfHostedWorkflows(unittest.TestCase):
             self.assertEqual(set(version.findall(own)), set(version.findall(hosted)), site)
             self.assertTrue(hugo_commands(hosted), site)
             self.assertEqual(hugo_commands(own), hugo_commands(hosted), site)
+
+    def test_one_shard_jobs_never_force_or_delete(self):
+        own = read("selfhosted-reference.aspose.org.yml")
+        shard_jobs = own.split(ONE_SHARD)[1].split("\n  cleanup:")[0]
+        self.assertNotIn("--force", shard_jobs.replace("No --force", ""))
+        self.assertEqual(shard_jobs.count("hugo deploy "), 1)
+        self.assertIn("--maxDeletes 0", shard_jobs)
+
+    def test_one_shard_builds_use_the_full_run_flags(self):
+        own = read("selfhosted-reference.aspose.org.yml")
+        for flag in ('--renderSegments "shared"', '--renderSegments "sitemap"', '--renderSegments "target"'):
+            self.assertEqual(own.count(flag), 2, flag)
+
+    def test_full_run_jobs_are_off_for_a_shard(self):
+        own = full_run(read("selfhosted-reference.aspose.org.yml"))
+        self.assertEqual(own.count("&& !github.event.inputs.shard && !github.event.inputs.restore_run"), 2)
 
     def test_status_checker_does_not_watch_them(self):
         self.assertNotIn("Self-hosted", read("deploy-status-checker.yml"))
