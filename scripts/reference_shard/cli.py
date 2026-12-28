@@ -10,10 +10,10 @@ purged; the candidate files and diffs land in the state folder instead.
 """
 from __future__ import annotations
 
-import http.client
 import argparse
 import difflib
 import hashlib
+import http.client
 import json
 import os
 import random
