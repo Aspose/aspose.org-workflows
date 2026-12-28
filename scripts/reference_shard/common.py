@@ -6,6 +6,8 @@ import tomllib
 from pathlib import Path
 
 HOSTS = {"production": "https://reference.aspose.org", "staging": "https://reference-qa.aspose.org"}
+# The generator always writes this address into the LLM files, in every environment.
+LLM_ENVIRONMENT = "production"
 BUCKETS = {"production": "reference-aspose-org", "staging": "reference-qa-aspose-org"}
 ENDPOINTS = {"production": "https://s3.dynabic.com", "staging": "https://s3-qa.dynabic.com"}
 CONTENT = Path("content/reference.aspose.org")

@@ -9,7 +9,7 @@ import datetime
 import json
 import re
 
-from .common import HOSTS, Stop
+from .common import HOSTS, LLM_ENVIRONMENT, Stop
 from .fragments import LINE, is_bullet, url_path
 from .llms_merge import SEPARATOR, Published, filter_lines
 from .sitemap_merge import ALTERNATE, SITEMAP, path_of
@@ -120,7 +120,8 @@ def manifest_text(site: dict, shards: dict, published: Published, commits: dict[
 
 
 def compose(site: dict, shards: dict, environment: str, commits: dict[str, str] | None = None) -> dict[str, str]:
-    published = Published(set(shards), set(site["known"]), environment)
+    # `environment` only matters to the sitemap records, which already carry their host
+    published = Published(set(shards), set(site["known"]), LLM_ENVIRONMENT)
     unknown = sorted(set(shards) - published.known)
     if unknown:
         raise Stop(f"records for shards the site record does not know: {unknown}")

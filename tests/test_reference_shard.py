@@ -289,6 +289,7 @@ class Purge(unittest.TestCase):
 class EndToEnd(Temp):
     """The steps in workflow order on a two-shard site: imaging/net is live, imaging/go is being added."""
 
+    ENVIRONMENT, SITE = "production", BASE      # SITE: the host in sitemaps; LLM files always name production
     CONFIG = 'disableLanguages = []\n[languages.en]\nweight = 1\n[languages.de]\nweight = 2\n'
     HOME = '<a href="/imaging/">i</a><a href="/imaging/net/">n</a>'
     NEW_HOME = HOME + '<a href="/imaging/go/">g</a>'
@@ -301,7 +302,7 @@ class EndToEnd(Temp):
         os.chdir(self.dir)
         self.addCleanup(os.chdir, previous)
         self.checkout()
-        index = "".join(f"<sitemap><loc>{BASE}/{l}/sitemap.xml</loc><lastmod>2026-01-01</lastmod></sitemap>"
+        index = "".join(f"<sitemap><loc>{self.SITE}/{l}/sitemap.xml</loc><lastmod>2026-01-01</lastmod></sitemap>"
                         for l in LANGS)
         self.index = f"<sitemapindex>{index}</sitemapindex>"
         net = bullet("imaging/net/")
@@ -311,12 +312,15 @@ class EndToEnd(Temp):
             "llms-full.txt": self.full(block("imaging/net/")), "imaging/llms.txt": self.family(net),
             "imaging/net/llms.txt": "x", "imaging.md": "m", "imaging.txt": "m", "index.md": "m", "index.txt": "m",
             "llms-manifest.json": json.dumps({"files": ["imaging.md", "imaging/net.md"]}),
-            "en/sitemap.xml": urlset(url(""), url("imaging/"), url("imaging/net/")), "de/sitemap.xml": urlset(url("de/")),
+            "en/sitemap.xml": self.urlset(url(""), url("imaging/"), url("imaging/net/")), "de/sitemap.xml": self.urlset(url("de/")),
             "sitemap.xml": self.index, "media/logo.png": "logo"}
         self.store, self.client = store_with()
         for key, body in live.items():
             self.client.add(key, body)
         self.client.list_objects_v2 = self.listing
+
+    def urlset(self, *entries):
+        return urlset(*entries).replace(f"<loc>{BASE}/", f"<loc>{self.SITE}/").replace(f'href="{BASE}/', f'href="{self.SITE}/')
 
     def root_index(self, *lines):
         return "\n\n## ".join(["# Site", "Aspose.Imaging\n" + "\n".join([bullet("imaging/"), *lines])])
@@ -338,7 +342,7 @@ class EndToEnd(Temp):
         return {"Contents": [{"Key": k, "ETag": f'"{len(d)}-{hash(d)}"'} for k, (d, _) in self.client.objects.items()]}
 
     def step(self, name, publish=False, state="state", shard="imaging/go", code=0, extra=()):
-        arguments = [name, "--environment", "production", "--shard", shard, "--state", state, *extra]
+        arguments = [name, "--environment", self.ENVIRONMENT, "--shard", shard, "--state", state, *extra]
         self.assertEqual(cli.main(arguments + (["--publish"] if publish else []), self.store), code, name)
 
     def build(self, folder, files):
@@ -353,7 +357,7 @@ class EndToEnd(Temp):
     def release_job(self, publish, state):
         go = bullet("imaging/go/")
         self.checkout()
-        self.builds({"en/sitemap.xml": urlset(url("imaging/go/")), "de/sitemap.xml": urlset(url("de/"))},
+        self.builds({"en/sitemap.xml": self.urlset(url("imaging/go/")), "de/sitemap.xml": self.urlset(url("de/"))},
                     {"imaging/go/llms.txt": "g", "imaging/go.md": "g", "llms.txt": self.root_index(go),
                      "llms-full.txt": self.full(block("imaging/go/")), "imaging/llms.txt": self.family(go),
                      "llms-manifest.json": json.dumps({"files": ["imaging/go.md"]})})
@@ -371,7 +375,7 @@ class EndToEnd(Temp):
     def publish_job(self, publish, state, home, shard="imaging/go", extra=(), code=0):
         net, go = bullet("imaging/net/"), bullet("imaging/go/")
         self.checkout()
-        self.builds({"en/sitemap.xml": urlset(url(""), url("imaging/")), "de/sitemap.xml": urlset(url("de/"))},
+        self.builds({"en/sitemap.xml": self.urlset(url(""), url("imaging/")), "de/sitemap.xml": self.urlset(url("de/"))},
                     {"llms.txt": self.root_index(go, net), "llms-full.txt": self.full(), "index.md": "m",
                      "index.txt": "m", "imaging.md": "m", "imaging.txt": "m", "imaging/llms.txt": self.family(go, net),
                      "llms-manifest.json": json.dumps({"files": ["imaging.md"]})})
@@ -432,7 +436,7 @@ class EndToEnd(Temp):
             for shard in ("imaging/go", "imaging/net"):     # each matrix job builds, deploys and records
                 line = bullet(shard + "/")
                 self.checkout()
-                self.builds({"en/sitemap.xml": urlset(url(shard + "/")), "de/sitemap.xml": urlset(url("de/"))},
+                self.builds({"en/sitemap.xml": self.urlset(url(shard + "/")), "de/sitemap.xml": self.urlset(url("de/"))},
                             {"llms.txt": self.root_index(line), "llms-full.txt": self.full(block(shard + "/")),
                              "imaging/llms.txt": self.family(line),
                              "llms-manifest.json": json.dumps({"files": [shard + ".md"]})})
@@ -476,6 +480,12 @@ class EndToEnd(Temp):
             with self.assertRaises(KeyboardInterrupt):
                 self.publish_job(True, "real", self.NEW_HOME)
             self.assertEqual({k: self.objects()[k] for k in before}, before)
+
+
+class EndToEndOnStaging(EndToEnd):
+    """Sitemaps name the staging host, the LLM files the production one."""
+
+    ENVIRONMENT, SITE = "staging", "https://reference-qa.aspose.org"
 
 
 if __name__ == "__main__":

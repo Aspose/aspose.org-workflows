@@ -9,7 +9,7 @@ import json
 import re
 import urllib.parse
 
-from .common import HOSTS, Stop, prefix
+from .common import HOSTS, LLM_ENVIRONMENT, Stop, prefix
 from .llms_merge import BULLET, split_full
 from .sitemap_merge import SITEMAP, parse
 
@@ -80,8 +80,8 @@ def extract(sitemaps: dict[str, str], llms: dict[str, str], known: set[str], env
 
     for name, text in llms.items():
         if name == "llms-full.txt":
-            for url, block in split_full(text, environment):
-                shard = shard_of(url_path(url, environment), known)
+            for url, block in split_full(text, LLM_ENVIRONMENT):
+                shard = shard_of(url_path(url, LLM_ENVIRONMENT), known)
                 (record(shard) if shard else site)["full"][url] = block
         elif name == "llms-manifest.json":
             manifest = json.loads(text)
@@ -94,8 +94,8 @@ def extract(sitemaps: dict[str, str], llms: dict[str, str], known: set[str], env
             if name != "llms.txt" and not PART.fullmatch(name):
                 raise Stop(f"unexpected LLM file {name}")
             site["templates"][name] = text
-            for url, line in lines_of(text, environment).items():
-                shard = shard_of(re.sub(r"/llms\.txt$", "", url_path(url, environment)), known)
+            for url, line in lines_of(text, LLM_ENVIRONMENT).items():
+                shard = shard_of(re.sub(r"/llms\.txt$", "", url_path(url, LLM_ENVIRONMENT)), known)
                 if shard:
                     record(shard)["lines"].setdefault(name, {})[url] = line
     return site, shards
