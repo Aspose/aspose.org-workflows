@@ -45,7 +45,9 @@ class S3Store:
                 if missing_ok and code in ("404", "NoSuchKey", "NotFound"):
                     return None
                 if attempt == 5:
-                    raise Stop(f"storage {name} failed for {arguments.get('Key', '')!r}: {error}") from error
+                    hint = (". Storage answers only from internal networks: is the VPN connected on the runner?"
+                            if code in ("403", "AccessDenied", "Forbidden") else "")
+                    raise Stop(f"storage {name} failed for {arguments.get('Key', '')!r}: {error}{hint}") from error
                 time.sleep(attempt * 3)
 
     def listing(self) -> dict[str, str]:
