@@ -605,33 +605,23 @@ jobs:
       AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
       BUNNY_KEY: ${{ secrets.BUNNY_NET }}
     steps:
-      - name: Reset sparse patterns left by the previous job
-        shell: bash
-        run: |
-          if [ -d .git ]; then
-            git config --unset core.sparseCheckoutCone || true
-            mkdir -p .git/info && printf 'configs\n' > .git/info/sparse-checkout
-          fi
-
-      - name: Checkout site repo (sparse)
-        uses: actions/checkout@v4
-        with:
-          repository: Aspose/aspose.org
-          token: ${{ secrets.REPO_TOKEN }}
-          persist-credentials: false
-          fetch-depth: 1
-          filter: blob:none
-          sparse-checkout: |
-            configs
-            content/reference.aspose.org/en
-          sparse-checkout-cone-mode: false
-
-      - name: Checkout the one-shard scripts
+      - name: Checkout the workflow scripts
         uses: actions/checkout@v4
         with:
           path: _wf
           persist-credentials: false
-          sparse-checkout: scripts/reference_shard
+          sparse-checkout: |
+            .github/actions/site-checkout
+            scripts/reference_shard
+
+      - name: Checkout site repo (sparse)
+        uses: ./_wf/.github/actions/site-checkout
+        with:
+          token: ${{ secrets.REPO_TOKEN }}
+          cone: "false"
+          sparse-checkout: |
+            configs
+            content/reference.aspose.org/en
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -670,14 +660,6 @@ jobs:
       AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
       BUNNY_KEY: ${{ secrets.BUNNY_NET }}
     steps:
-      - name: Reset sparse patterns left by the previous job
-        shell: bash
-        run: |
-          if [ -d .git ]; then
-            git config --unset core.sparseCheckoutCone || true
-            mkdir -p .git/info && printf 'configs\n' > .git/info/sparse-checkout
-          fi
-
       - name: Split the shard name
         id: names
         shell: bash
@@ -686,15 +668,21 @@ jobs:
           echo "family=${SHARD%/*}" >> "$GITHUB_OUTPUT"
           echo "shard=$SHARD" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout site repo (sparse)
+      - name: Checkout the workflow scripts
         uses: actions/checkout@v4
         with:
-          repository: Aspose/aspose.org
-          token: ${{ secrets.REPO_TOKEN }}
+          path: _wf
           persist-credentials: false
+          sparse-checkout: |
+            .github/actions/site-checkout
+            scripts/reference_shard
+
+      - name: Checkout site repo (sparse)
+        uses: ./_wf/.github/actions/site-checkout
+        with:
+          token: ${{ secrets.REPO_TOKEN }}
           ref: ${{ needs.resolve.outputs.sha }}
-          fetch-depth: 1
-          filter: blob:none
+          cone: "false"
           sparse-checkout: |
             configs
             layouts
@@ -707,14 +695,6 @@ jobs:
             content/reference.aspose.org/*/*/*/_index.md
             content/reference.aspose.org/*/${{ steps.names.outputs.family }}/_index*.md
             content/reference.aspose.org/*/${{ steps.names.outputs.shard }}
-          sparse-checkout-cone-mode: false
-
-      - name: Checkout the one-shard scripts
-        uses: actions/checkout@v4
-        with:
-          path: _wf
-          persist-credentials: false
-          sparse-checkout: scripts/reference_shard
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -781,15 +761,12 @@ jobs:
           fi
 
       - name: Checkout English reference content for the LLM files (separate tree)
-        uses: actions/checkout@v4
+        uses: ./_wf/.github/actions/site-checkout
         with:
-          repository: Aspose/aspose.org
           token: ${{ secrets.REPO_TOKEN }}
-          persist-credentials: false
           ref: ${{ needs.resolve.outputs.sha }}
           path: llms-src
-          fetch-depth: 1
-          filter: blob:none
+          cone: "false"
           sparse-checkout: |
             scripts/generator
             scripts/pipeline/core
@@ -799,7 +776,6 @@ jobs:
             content/reference.aspose.org/en/*/*/_index.md
             content/reference.aspose.org/en/ai-agents.md
             content/reference.aspose.org/en/${{ steps.names.outputs.shard }}
-          sparse-checkout-cone-mode: false
 
       - name: Generate LLM files
         shell: bash
@@ -866,23 +842,21 @@ jobs:
       AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
       BUNNY_KEY: ${{ secrets.BUNNY_NET }}
     steps:
-      - name: Reset sparse patterns left by the previous job
-        shell: bash
-        run: |
-          if [ -d .git ]; then
-            git config --unset core.sparseCheckoutCone || true
-            mkdir -p .git/info && printf 'configs\n' > .git/info/sparse-checkout
-          fi
-
-      - name: Checkout site repo (sparse)
+      - name: Checkout the workflow scripts
         uses: actions/checkout@v4
         with:
-          repository: Aspose/aspose.org
-          token: ${{ secrets.REPO_TOKEN }}
+          path: _wf
           persist-credentials: false
+          sparse-checkout: |
+            .github/actions/site-checkout
+            scripts/reference_shard
+
+      - name: Checkout site repo (sparse)
+        uses: ./_wf/.github/actions/site-checkout
+        with:
+          token: ${{ secrets.REPO_TOKEN }}
           ref: ${{ needs.resolve.outputs.sha }}
-          fetch-depth: 1
-          filter: blob:none
+          cone: "false"
           sparse-checkout: |
             configs
             layouts
@@ -895,14 +869,6 @@ jobs:
             content/reference.aspose.org/*/*/_index.md
             content/reference.aspose.org/*/*/*/_index.md
             content/reference.aspose.org/en/ai-agents.md
-          sparse-checkout-cone-mode: false
-
-      - name: Checkout the one-shard scripts
-        uses: actions/checkout@v4
-        with:
-          path: _wf
-          persist-credentials: false
-          sparse-checkout: scripts/reference_shard
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -961,23 +927,21 @@ jobs:
       AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
       BUNNY_KEY: ${{ secrets.BUNNY_NET }}
     steps:
-      - name: Reset sparse patterns left by the previous job
-        shell: bash
-        run: |
-          if [ -d .git ]; then
-            git config --unset core.sparseCheckoutCone || true
-            mkdir -p .git/info && printf 'configs\n' > .git/info/sparse-checkout
-          fi
-
-      - name: Checkout site repo (sparse)
+      - name: Checkout the workflow scripts
         uses: actions/checkout@v4
         with:
-          repository: Aspose/aspose.org
-          token: ${{ secrets.REPO_TOKEN }}
+          path: _wf
           persist-credentials: false
+          sparse-checkout: |
+            .github/actions/site-checkout
+            scripts/reference_shard
+
+      - name: Checkout site repo (sparse)
+        uses: ./_wf/.github/actions/site-checkout
+        with:
+          token: ${{ secrets.REPO_TOKEN }}
           ref: ${{ needs.resolve.outputs.sha }}
-          fetch-depth: 0
-          filter: blob:none
+          cone: "false"
           sparse-checkout: |
             configs
             layouts
@@ -987,14 +951,6 @@ jobs:
             data
             i18n
             content/reference.aspose.org
-          sparse-checkout-cone-mode: false
-
-      - name: Checkout the one-shard scripts
-        uses: actions/checkout@v4
-        with:
-          path: _wf
-          persist-credentials: false
-          sparse-checkout: scripts/reference_shard
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -1049,34 +1005,24 @@ jobs:
       AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
       BUNNY_KEY: ${{ secrets.BUNNY_NET }}
     steps:
-      - name: Reset sparse patterns left by the previous job
-        shell: bash
-        run: |
-          if [ -d .git ]; then
-            git config --unset core.sparseCheckoutCone || true
-            mkdir -p .git/info && printf 'configs\n' > .git/info/sparse-checkout
-          fi
-
-      - name: Checkout site repo (sparse)
-        uses: actions/checkout@v4
-        with:
-          repository: Aspose/aspose.org
-          token: ${{ secrets.REPO_TOKEN }}
-          persist-credentials: false
-          ref: ${{ needs.resolve.outputs.sha }}
-          fetch-depth: 1
-          filter: blob:none
-          sparse-checkout: |
-            configs
-            content/reference.aspose.org/en/*/*/_index.md
-          sparse-checkout-cone-mode: false
-
-      - name: Checkout the one-shard scripts
+      - name: Checkout the workflow scripts
         uses: actions/checkout@v4
         with:
           path: _wf
           persist-credentials: false
-          sparse-checkout: scripts/reference_shard
+          sparse-checkout: |
+            .github/actions/site-checkout
+            scripts/reference_shard
+
+      - name: Checkout site repo (sparse)
+        uses: ./_wf/.github/actions/site-checkout
+        with:
+          token: ${{ secrets.REPO_TOKEN }}
+          ref: ${{ needs.resolve.outputs.sha }}
+          cone: "false"
+          sparse-checkout: |
+            configs
+            content/reference.aspose.org/en/*/*/_index.md
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -1087,15 +1033,12 @@ jobs:
         run: pip install boto3 pyyaml
 
       - name: Checkout English reference content for the LLM files (separate tree)
-        uses: actions/checkout@v4
+        uses: ./_wf/.github/actions/site-checkout
         with:
-          repository: Aspose/aspose.org
           token: ${{ secrets.REPO_TOKEN }}
-          persist-credentials: false
           ref: ${{ needs.resolve.outputs.sha }}
           path: llms-src
-          fetch-depth: 1
-          filter: blob:none
+          cone: "false"
           sparse-checkout: |
             scripts/generator
             scripts/pipeline/core
@@ -1106,7 +1049,6 @@ jobs:
             content/reference.aspose.org/en/ai-agents.md
             content/reference.aspose.org/en/*/*/*.md
             content/reference.aspose.org/en/*/*/*/*.md
-          sparse-checkout-cone-mode: false
 
       - name: Generate LLM files
         shell: bash
@@ -1148,33 +1090,23 @@ jobs:
       AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
       BUNNY_KEY: ${{ secrets.BUNNY_NET }}
     steps:
-      - name: Reset sparse patterns left by the previous job
-        shell: bash
-        run: |
-          if [ -d .git ]; then
-            git config --unset core.sparseCheckoutCone || true
-            mkdir -p .git/info && printf 'configs\n' > .git/info/sparse-checkout
-          fi
-
-      - name: Checkout site repo (sparse)
-        uses: actions/checkout@v4
-        with:
-          repository: Aspose/aspose.org
-          token: ${{ secrets.REPO_TOKEN }}
-          persist-credentials: false
-          ref: ${{ needs.resolve.outputs.sha }}
-          fetch-depth: 1
-          filter: blob:none
-          sparse-checkout: |
-            configs
-          sparse-checkout-cone-mode: false
-
-      - name: Checkout the one-shard scripts
+      - name: Checkout the workflow scripts
         uses: actions/checkout@v4
         with:
           path: _wf
           persist-credentials: false
-          sparse-checkout: scripts/reference_shard
+          sparse-checkout: |
+            .github/actions/site-checkout
+            scripts/reference_shard
+
+      - name: Checkout site repo (sparse)
+        uses: ./_wf/.github/actions/site-checkout
+        with:
+          token: ${{ secrets.REPO_TOKEN }}
+          ref: ${{ needs.resolve.outputs.sha }}
+          cone: "false"
+          sparse-checkout: |
+            configs
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -1206,32 +1138,22 @@ jobs:
       AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
       BUNNY_KEY: ${{ secrets.BUNNY_NET }}
     steps:
-      - name: Reset sparse patterns left by the previous job
-        shell: bash
-        run: |
-          if [ -d .git ]; then
-            git config --unset core.sparseCheckoutCone || true
-            mkdir -p .git/info && printf 'configs\n' > .git/info/sparse-checkout
-          fi
-
-      - name: Checkout site repo (sparse)
-        uses: actions/checkout@v4
-        with:
-          repository: Aspose/aspose.org
-          token: ${{ secrets.REPO_TOKEN }}
-          persist-credentials: false
-          fetch-depth: 1
-          filter: blob:none
-          sparse-checkout: |
-            configs
-          sparse-checkout-cone-mode: false
-
-      - name: Checkout the one-shard scripts
+      - name: Checkout the workflow scripts
         uses: actions/checkout@v4
         with:
           path: _wf
           persist-credentials: false
-          sparse-checkout: scripts/reference_shard
+          sparse-checkout: |
+            .github/actions/site-checkout
+            scripts/reference_shard
+
+      - name: Checkout site repo (sparse)
+        uses: ./_wf/.github/actions/site-checkout
+        with:
+          token: ${{ secrets.REPO_TOKEN }}
+          cone: "false"
+          sparse-checkout: |
+            configs
 
       - name: Setup Python
         uses: actions/setup-python@v5
