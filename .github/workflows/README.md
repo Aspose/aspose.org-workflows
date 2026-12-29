@@ -56,6 +56,8 @@ gh workflow run $W -f environment=staging -f rollback_to=<version> -f publish=tr
 
 - A full run records a release per shard and ends by composing the global files from the ledger. If a shard shows "Release not recorded", that shard keeps its previous entry.
 - Rollback restores what is listed, not the content of shard pages.
+- The shard is uploaded by `scripts/reference_shard/upload.py`, which lists only that shard's folders. Headers come from `[[deployment.matchers]]` in the site config. `-f uploader=hugo` uses `hugo deploy` instead.
+- Every step prints where its time went (`Time:` in the run summary).
 - After a dry run, read `~/reference-shard-state/<environment>/<run id>/candidates/` on the runner: every new file, with diffs.
 
 ## Deploy
