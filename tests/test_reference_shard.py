@@ -352,6 +352,17 @@ class ContentCheck(Temp):
         self.assertEqual(sorted(size for _, size in asked if isinstance(size, int)), [100])
 
 
+    def test_a_stale_address_is_purged_again(self):
+        store, _ = store_with({"sitemap.xml": "new", "note.txt": "small"})
+        run = mock.Mock(environment="staging", store=store)
+        answers = {"sitemap.xml": [False, True], "note.txt": [True]}
+        with mock.patch.object(cli, "serves", lambda item: answers[item[0].rsplit("/", 1)[1]].pop(0)), \
+                mock.patch.object(cli, "cache_state", return_value="HIT"), mock.patch.object(cli.time, "sleep"), \
+                mock.patch.object(purge, "purge") as purged:
+            cli.check_content(run, ["sitemap.xml", "note.txt"])
+        purged.assert_called_once_with([("https://reference-qa.aspose.org/sitemap.xml", True)])
+
+
 class Sections(Temp):
     def test_folders_without_an_index_page_get_their_pages(self):
         every = tree(self.dir / "all", {"ar/html/python/Attr.md": "a", "ar/imaging/_index.md": "i",

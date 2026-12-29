@@ -344,12 +344,25 @@ def serves(item: tuple[str, bytes]) -> bool:
         return False
 
 
-def retry(items: list, passes, what: str, workers: int = WORKERS) -> None:
+def cache_state(url: str) -> str:
+    """What the CDN says about its copy, for the log."""
+    request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "aspose-shard-check"})
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return ", ".join(f"{name}: {response.headers.get(name)}"
+                             for name in ("CDN-Cache", "CDN-CachedAt", "Last-Modified", "Content-Length"))
+    except (OSError, http.client.HTTPException) as error:
+        return type(error).__name__
+
+
+def retry(items: list, passes, what: str, workers: int = WORKERS, again=None) -> None:
     pending = list(items)
     for attempt in (1, 2, 3, 4):
         pending = [item for item, ok in zip(pending, parallel(passes, pending, workers)) if not ok]
         if not pending:
             return
+        if again and attempt < 4:
+            again(pending)
         time.sleep(attempt * 20)
     names = [item[0] if isinstance(item, tuple) else item for item in pending]
     raise Stop(f"{len(pending)} addresses {what}: {names[:10]}")
@@ -368,7 +381,14 @@ def check_content(run: Run, keys: list[str]) -> None:
         return url, size if size > COMPARE_LIMIT else run.store.get(key)
 
     items = parallel(expected, keys)
-    retry(items, serves, "still serve other content after the purge")
+    key_of = {url: key for (url, _), key in zip(items, keys)}
+
+    def purge_again(stale):
+        for url, _ in stale:
+            say(f"Still stale, purging again: {url} ({cache_state(url)})")
+        purge.purge(purge.targets(run.environment, [key_of[url] for url, _ in stale]))
+
+    retry(items, serves, "still serve other content after the purge", again=purge_again)
 
 
 def check_sitemaps(run: Run, files: dict[str, str], releases: dict, exists, linked: dict[str, set[str]]) -> None:
