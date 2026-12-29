@@ -39,7 +39,15 @@ in_store config maintenance.auto false
 # The lock is held, so any git lock file left here belongs to a run that was cancelled.
 find "$store" -name '*.lock' -delete
 
-fetch() { timeout 3600 git --git-dir="$store" fetch -q --no-tags origin "$1"; }
+# The runners' network drops now and then (a name that does not resolve, a broken transfer), so try again.
+fetch() {
+  local attempt
+  for attempt in 1 2 3 4; do
+    timeout 3600 git --git-dir="$store" fetch -q --no-tags origin "$1" && return 0
+    [ "$attempt" = 4 ] || sleep $((attempt * ${FETCH_WAIT:-15}))
+  done
+  return 1
+}
 fetch '+refs/heads/main:refs/heads/main'
 ref=${REF:-refs/heads/main}
 if ! in_store cat-file -e "$ref^{commit}" 2>/dev/null; then

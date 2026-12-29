@@ -43,7 +43,7 @@ def origin(tmp_path):
 
 def environment(tmp_path, origin, **extra):
     env = dict(os.environ, SITE_URL=f"file://{origin}", SITE_STORE=str(tmp_path / "store.git"),
-               SPARSE="configs\ncontent/x")
+               SPARSE="configs\ncontent/x", FETCH_WAIT="0")
     env.update(extra)
     return env
 
@@ -119,3 +119,17 @@ def test_an_unreadable_source_fails_and_releases_the_lock(tmp_path, origin):
         checkout(tmp_path, origin, work, SITE_URL=f"file://{tmp_path / 'missing'}")
     checkout(tmp_path, origin, work)
 
+
+
+def test_a_fetch_that_drops_is_tried_again(tmp_path, origin):
+    shim = tmp_path / "bin" / "git"
+    shim.parent.mkdir()
+    shim.write_text('#!/usr/bin/env bash\n'
+                    'if [[ " $* " == *" fetch "* ]] && [ ! -e "$FAILED" ]; then touch "$FAILED"; exit 128; fi\n'
+                    f'exec "{shutil.which("git")}" "$@"\n')
+    shim.chmod(0o755)
+    work = tmp_path / "work"
+    checkout(tmp_path, origin, work, PATH=f"{shim.parent}{os.pathsep}{os.environ['PATH']}",
+             FAILED=str(tmp_path / "failed"))
+    assert (tmp_path / "failed").exists()
+    assert (work / "configs" / "a.toml").read_text() == "one"

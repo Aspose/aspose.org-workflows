@@ -23,6 +23,11 @@ on:
         description: "One-shard run: commit of Aspose/aspose.org to build. Empty = tip of main"
         type: string
         default: ""
+      uploader:
+        description: "One-shard run only: how the shard is sent to storage"
+        type: choice
+        options: [own, hugo]
+        default: own
       ledger:
         description: "bootstrap: create the release ledger from the live files. verify: compare ledger and live"
         type: choice
@@ -44,6 +49,9 @@ concurrency:
   group: reference-aspose-org-${{ github.event.inputs.environment }}
   cancel-in-progress: false
 
+
+env:
+  PYTHONUNBUFFERED: "1"
 jobs:
   discover:
     name: "discover shards"
@@ -897,10 +905,15 @@ jobs:
       - name: Setup Hugo
         shell: bash
         run: |
-          wget -q https://github.com/gohugoio/hugo/releases/download/v0.154.5/hugo_extended_withdeploy_0.154.5_linux-amd64.tar.gz
-          echo "f0bab863f4776e389cfe4eadfd9b9d7507336a8ae60b41d0f8f8eff10321d6c1  hugo_extended_withdeploy_0.154.5_linux-amd64.tar.gz" | sha256sum -c -
-          tar xf hugo_extended_withdeploy_0.154.5_linux-amd64.tar.gz
-          mkdir -p "$RUNNER_TEMP/bin" && mv hugo "$RUNNER_TEMP/bin/hugo"
+          # the archive stays on the runner; its checksum is checked every time
+          archive="$HOME/tools/hugo_extended_withdeploy_0.154.5_linux-amd64.tar.gz"
+          sum="f0bab863f4776e389cfe4eadfd9b9d7507336a8ae60b41d0f8f8eff10321d6c1  $archive"
+          if ! echo "$sum" | sha256sum -c --status - 2>/dev/null; then
+            mkdir -p "$HOME/tools"
+            wget -q -O "$archive" "https://github.com/gohugoio/hugo/releases/download/v0.154.5/$(basename "$archive")"
+            echo "$sum" | sha256sum -c -
+          fi
+          mkdir -p "$RUNNER_TEMP/bin" && tar xf "$archive" -C "$RUNNER_TEMP/bin" hugo
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/bin/hugo" version
 
@@ -1009,13 +1022,21 @@ jobs:
 
       - name: Upload the shard
         if: github.event.inputs.publish == 'true'
+        env:
+          UPLOADER: ${{ github.event.inputs.uploader }}
         shell: bash
-        # No --force: only changed files. --maxDeletes 0: nothing is ever deleted.
+        # Only changed files are sent and nothing is ever deleted, by either tool. "own" lists just this shard's
+        # folders; "hugo" lists the whole bucket first and is kept as the fallback.
         run: |
           for attempt in 1 2 3; do
-            hugo deploy --config "$RUNNER_TEMP/job.toml" \
-                        --target "${ENVIRONMENT}_ceph" \
-                        --maxDeletes 0 && break
+            if [ "$UPLOADER" = hugo ]; then
+              hugo deploy --config "$RUNNER_TEMP/job.toml" \
+                          --target "${ENVIRONMENT}_ceph" \
+                          --maxDeletes 0 && break
+            else
+              python -I _wf/scripts/reference_shard/cli.py shard-upload --environment "$ENVIRONMENT" \
+                --state "$HOME/reference-shard-state/$ENVIRONMENT/$GITHUB_RUN_ID" --publish && break
+            fi
             if [ "$attempt" = 3 ]; then echo "::error title=Upload failed::3 attempts failed"; exit 1; fi
             echo "::warning title=Upload retry::attempt $attempt failed, retrying in $((attempt * 30))s"
             sleep $((attempt * 30))
@@ -1108,10 +1129,15 @@ jobs:
       - name: Setup Hugo
         shell: bash
         run: |
-          wget -q https://github.com/gohugoio/hugo/releases/download/v0.154.5/hugo_extended_withdeploy_0.154.5_linux-amd64.tar.gz
-          echo "f0bab863f4776e389cfe4eadfd9b9d7507336a8ae60b41d0f8f8eff10321d6c1  hugo_extended_withdeploy_0.154.5_linux-amd64.tar.gz" | sha256sum -c -
-          tar xf hugo_extended_withdeploy_0.154.5_linux-amd64.tar.gz
-          mkdir -p "$RUNNER_TEMP/bin" && mv hugo "$RUNNER_TEMP/bin/hugo"
+          # the archive stays on the runner; its checksum is checked every time
+          archive="$HOME/tools/hugo_extended_withdeploy_0.154.5_linux-amd64.tar.gz"
+          sum="f0bab863f4776e389cfe4eadfd9b9d7507336a8ae60b41d0f8f8eff10321d6c1  $archive"
+          if ! echo "$sum" | sha256sum -c --status - 2>/dev/null; then
+            mkdir -p "$HOME/tools"
+            wget -q -O "$archive" "https://github.com/gohugoio/hugo/releases/download/v0.154.5/$(basename "$archive")"
+            echo "$sum" | sha256sum -c -
+          fi
+          mkdir -p "$RUNNER_TEMP/bin" && tar xf "$archive" -C "$RUNNER_TEMP/bin" hugo
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/bin/hugo" version
 
