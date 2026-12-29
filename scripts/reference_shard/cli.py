@@ -33,7 +33,7 @@ from reference_shard import audit, compose, fragments, ledger, published, purge,
 from reference_shard import snapshot, upload, write_scope  # noqa: E402
 from reference_shard.common import (CONTENT, HOSTS, Stop, active_languages, check_shard, load_config,  # noqa: E402
                                     page_key, prefix)
-from reference_shard.store import S3Store, parallel, plain, text_of  # noqa: E402
+from reference_shard.store import WORKERS, S3Store, parallel, plain, text_of  # noqa: E402
 
 CONFIG = Path("configs/reference.aspose.org.toml")
 EVERY_PAGE = Path("all") / CONTENT          # a second checkout with every content file, for the completeness check
@@ -42,6 +42,9 @@ SITEMAPS = Path("public-sitemap")
 ADDED = Path("added-sections.json")
 BUDGET = 33000
 COMPARE_LIMIT = 5 * 1024 * 1024
+URL_WORKERS = 64
+# Sitemap addresses asked for after a publish. The sitemaps themselves are checked against storage before it.
+SITEMAP_SAMPLE = 500
 
 
 def say(text: str) -> None:
@@ -326,9 +329,9 @@ def status(url: str) -> int | str:
 
 
 def serves(item: tuple[str, bytes]) -> bool:
-    """Does the CDN hand out this content? Large files are compared by stored size only."""
+    """Does the CDN hand out this content? Large files are given as their stored size and compared by that only."""
     url, stored = item
-    big = len(stored) > COMPARE_LIMIT
+    big = isinstance(stored, int)
     request = urllib.request.Request(url, method="HEAD" if big else "GET",
                                      headers={"User-Agent": "aspose-shard-check"})
     try:
@@ -336,15 +339,15 @@ def serves(item: tuple[str, bytes]) -> bool:
             if not big:
                 return plain(response.read()) == plain(stored)
             length = response.headers.get("Content-Length")
-            return length is None or int(length) == len(stored)
+            return length is None or int(length) == stored
     except (OSError, http.client.HTTPException):
         return False
 
 
-def retry(items: list, passes, what: str) -> None:
+def retry(items: list, passes, what: str, workers: int = WORKERS) -> None:
     pending = list(items)
     for attempt in (1, 2, 3, 4):
-        pending = [item for item, ok in zip(pending, parallel(passes, pending)) if not ok]
+        pending = [item for item, ok in zip(pending, parallel(passes, pending, workers)) if not ok]
         if not pending:
             return
         time.sleep(attempt * 20)
@@ -353,13 +356,18 @@ def retry(items: list, passes, what: str) -> None:
 
 
 def check_urls(urls: list[str]) -> None:
-    retry(urls, lambda url: status(url) == 200, "do not answer 200")
+    retry(urls, lambda url: status(url) == 200, "do not answer 200", URL_WORKERS)
 
 
 def check_content(run: Run, keys: list[str]) -> None:
     host = HOSTS[run.environment]
-    items = [(host + "/" + (key[: -len("index.html")] if key.endswith("index.html") else key), run.store.get(key))
-             for key in keys]
+
+    def expected(key):
+        size = run.store.head(key)["Length"]
+        url = host + "/" + (key[: -len("index.html")] if key.endswith("index.html") else key)
+        return url, size if size > COMPARE_LIMIT else run.store.get(key)
+
+    items = parallel(expected, keys)
     retry(items, serves, "still serve other content after the purge")
 
 
@@ -499,7 +507,7 @@ def publish(run: Run) -> None:
         entries = [u for key, text in composed.items() if key.endswith("/sitemap.xml")
                    for u in re.findall(r"<loc>([^<]+)</loc>", text)]
         check_urls(sorted({HOSTS[run.environment] + p for p in links}
-                          | set(random.sample(entries, min(2000, len(entries))))))
+                          | set(random.sample(entries, min(SITEMAP_SAMPLE, len(entries))))))
     except BaseException:
         snapshot.restore(run.store, folder)
         purge.purge(purge.targets(run.environment, list(written)))

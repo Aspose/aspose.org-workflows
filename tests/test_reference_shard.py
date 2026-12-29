@@ -14,6 +14,7 @@ import tempfile
 import unittest
 import urllib.error
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
@@ -53,7 +54,7 @@ class FakeClient:
 
     def head_object(self, Bucket, Key):
         data, meta = self._find(Key)
-        return dict(meta, ETag=f'"{hashlib.md5(data).hexdigest()}"', Metadata=meta.get("Metadata", {}))
+        return dict(meta, ETag=f'"{hashlib.md5(data).hexdigest()}"', ContentLength=len(data), Metadata=meta.get("Metadata", {}))
 
     def get_object(self, Bucket, Key):
         return {"Body": io.BytesIO(self._find(Key)[0])}
@@ -335,6 +336,20 @@ class Upload(Temp):
         self.assertEqual(gzip.decompress(client.objects["imaging/go/index.html"][0]), b"new")
         self.assertIn("imaging/go/old.md", client.objects)      # nothing is deleted
         self.assertEqual(upload.upload(store, public, keys, store.listing_in(folders), self.rules()), [])
+
+
+class ContentCheck(Temp):
+    def test_large_files_are_checked_by_size_without_downloading_them(self):
+        store, client = store_with({"en/sitemap.xml": "x" * 100, "note.txt": "small"})
+        asked, fetched = [], []
+        real = store.get
+        store.get = lambda key: fetched.append(key) or real(key)
+        run = mock.Mock(environment="staging", store=store)
+        with mock.patch.object(cli, "COMPARE_LIMIT", 10), \
+                mock.patch.object(cli, "serves", lambda item: asked.append(item) or True):
+            cli.check_content(run, ["en/sitemap.xml", "note.txt"])
+        self.assertEqual(fetched, ["note.txt"])
+        self.assertEqual(sorted(size for _, size in asked if isinstance(size, int)), [100])
 
 
 class Sections(Temp):

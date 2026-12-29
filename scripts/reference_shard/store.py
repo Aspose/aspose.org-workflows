@@ -92,6 +92,7 @@ class S3Store:
         meta = {name: reply[name] for name in KEPT if reply.get(name)}
         meta["Metadata"] = dict(reply.get("Metadata", {}))
         meta["ETag"] = reply["ETag"].strip('"')
+        meta["Length"] = reply.get("ContentLength")
         return meta
 
     def get(self, key: str) -> bytes | None:
