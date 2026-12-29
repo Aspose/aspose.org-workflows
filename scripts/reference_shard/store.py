@@ -17,9 +17,9 @@ def plain(data: bytes) -> bytes:
     return gzip.decompress(data) if data[:2] == b"\x1f\x8b" else data
 
 
-def parallel(function, items) -> list:
+def parallel(function, items, workers: int = WORKERS) -> list:
     items = list(items)
-    with futures.ThreadPoolExecutor(WORKERS) as pool:
+    with futures.ThreadPoolExecutor(workers) as pool:
         return list(pool.map(function, items))
 
 
@@ -54,23 +54,34 @@ class S3Store:
                     raise Stop(f"storage {name} failed for {arguments.get('Key', '')!r}: {error}{hint}") from error
                 time.sleep(attempt * 3)
 
-    def listing(self) -> dict[str, str]:
-        """Every key in the bucket with its ETag. Top-level folders are listed side by side."""
-        def pages(folder: str, delimiter: str = ""):
-            token, found, folders = None, {}, []
-            while True:
-                extra = {"Delimiter": delimiter} if delimiter else {}
-                if token:
-                    extra["ContinuationToken"] = token
-                reply = self._call("list_objects_v2", Prefix=folder, **extra)
-                found.update({o["Key"]: o["ETag"].strip('"') for o in reply.get("Contents", [])})
-                folders += [p["Prefix"] for p in reply.get("CommonPrefixes", [])]
-                if not reply.get("IsTruncated"):
-                    return found, folders
-                token = reply["NextContinuationToken"]
+    def _pages(self, folder: str, delimiter: str = "") -> tuple[dict[str, str], list[str]]:
+        token, found, folders = None, {}, []
+        while True:
+            extra = {"Delimiter": delimiter} if delimiter else {}
+            if token:
+                extra["ContinuationToken"] = token
+            reply = self._call("list_objects_v2", Prefix=folder, **extra)
+            found.update({o["Key"]: o["ETag"].strip('"') for o in reply.get("Contents", [])})
+            folders += [p["Prefix"] for p in reply.get("CommonPrefixes", [])]
+            if not reply.get("IsTruncated"):
+                return found, folders
+            token = reply["NextContinuationToken"]
 
-        result, folders = pages("", "/")
-        for found, _ in parallel(pages, folders):
+    def listing_in(self, folders: list[tuple[str, str]]) -> dict[str, str]:
+        """Keys and ETags of the named (prefix, delimiter) folders only."""
+        result = {}
+        for found, _ in parallel(lambda f: self._pages(*f), folders):
+            result.update(found)
+        return result
+
+    def listing(self) -> dict[str, str]:
+        """Every key in the bucket with its ETag. Folders two levels down are listed side by side."""
+        result, top = self._pages("", "/")
+        deeper = []
+        for found, folders in parallel(lambda folder: self._pages(folder, "/"), top):
+            result.update(found)
+            deeper += folders
+        for found, _ in parallel(self._pages, deeper):
             result.update(found)
         return result
 

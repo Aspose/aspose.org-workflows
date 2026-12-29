@@ -10,11 +10,14 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+from pathlib import Path
 
 from .common import Stop
+from .store import parallel
 
 ROOT = "_deploy-state/"
 CURRENT = ROOT + "current.json"
+PUBLISHED = ROOT + "published.json"
 SITE = "_site"
 JSON = {"ContentType": "application/json"}
 
@@ -28,8 +31,9 @@ def release_key(name: str, identifier: str) -> str:
 
 
 class Ledger:
-    def __init__(self, store):
-        self.store = store
+    def __init__(self, store, cache: Path | None = None):
+        """cache: a folder to keep records in. A record is named after its content, so a kept copy never goes stale."""
+        self.store, self.cache = store, cache
 
     def state(self) -> dict | None:
         data = self.store.get(CURRENT)
@@ -42,23 +46,44 @@ class Ledger:
         key = release_key(name, identifier)
         if self.store.head(key) is None:
             self.store.put_raw(key, gzip.compress(data, mtime=0), {"ContentType": "application/gzip"}, False)
-        self.get(name, identifier)
+        self.get(name, identifier, cached=False)        # what is in storage, not what is kept here
         return identifier
 
-    def get(self, name: str, identifier: str) -> dict:
+    def get(self, name: str, identifier: str, cached: bool = True) -> dict:
+        kept = self.cache / name.replace("/", "--") / f"{identifier}.json" if self.cache else None
+        if cached and kept and kept.is_file():
+            plain = kept.read_bytes()
+            if hashlib.sha256(plain).hexdigest()[:20] == identifier:
+                return json.loads(plain)
         data = self.store.get(release_key(name, identifier))
         if data is None:
             raise Stop(f"the ledger names a record that is not there: {name} {identifier}")
         plain = gzip.decompress(data)
         if hashlib.sha256(plain).hexdigest()[:20] != identifier:
             raise Stop(f"the record {name} {identifier} is damaged")
+        if kept:
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            kept.write_bytes(plain)
         return json.loads(plain)
+
+    def get_many(self, wanted: dict[str, str]) -> dict[str, dict]:
+        """{name: record} for {name: id}, fetched side by side."""
+        names = sorted(wanted)
+        return dict(zip(names, parallel(lambda name: self.get(name, wanted[name]), names)))
+
+    def published(self) -> dict[str, dict]:
+        """{key: {"plain": hash of the content, "etag": storage checksum}} of the global files as last published."""
+        data = self.store.get(PUBLISHED)
+        return {} if data is None else json.loads(data)
+
+    def note_published(self, files: dict[str, dict]) -> None:
+        self.store.put_raw(PUBLISHED, encode(files), JSON, False)
 
     def records(self, state: dict) -> tuple[dict, dict, dict]:
         """(site record, {shard: record}, {shard: content commit}) of a state."""
         shards = state["shards"]
         return (self.get(SITE, state["site"]),
-                {shard: self.get(shard, entry["release"]) for shard, entry in sorted(shards.items())},
+                self.get_many({shard: entry["release"] for shard, entry in shards.items()}),
                 {shard: entry["commit"] for shard, entry in shards.items()})
 
     def _write(self, state: dict) -> None:

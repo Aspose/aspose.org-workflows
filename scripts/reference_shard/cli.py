@@ -30,7 +30,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from reference_shard import audit, compose, fragments, ledger, published, purge, sitemap_merge  # noqa: E402
-from reference_shard import snapshot, write_scope  # noqa: E402
+from reference_shard import snapshot, upload, write_scope  # noqa: E402
 from reference_shard.common import (CONTENT, HOSTS, Stop, active_languages, check_shard, load_config,  # noqa: E402
                                     page_key, prefix)
 from reference_shard.store import S3Store, parallel, plain, text_of  # noqa: E402
@@ -45,11 +45,30 @@ COMPARE_LIMIT = 5 * 1024 * 1024
 
 
 def say(text: str) -> None:
-    print(text)
+    print(text, flush=True)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a", encoding="utf-8") as handle:
             handle.write(text[:60000] + "\n\n")
+
+
+class Timer:
+    """Seconds spent in each part of a step, printed as it happens and listed at the end."""
+
+    def __init__(self):
+        self.started = self.last = time.monotonic()
+        self.parts = []
+
+    def mark(self, name: str) -> None:
+        now = time.monotonic()
+        self.parts.append((name, now - self.last))
+        print(f"timing: {name} {now - self.last:.1f}s", flush=True)
+        self.last = now
+
+    def report(self, step: str) -> None:
+        total = time.monotonic() - self.started
+        detail = ", ".join(f"{name} {seconds:.0f}s" for name, seconds in self.parts)
+        say(f"Time: {step} {total:.0f}s" + (f" ({detail})" if detail else ""))
 
 
 class Run:
@@ -59,7 +78,8 @@ class Run:
         self.state = Path(args.state)
         self.state.mkdir(parents=True, exist_ok=True)
         self.store = store or S3Store(args.environment)
-        self.ledger = ledger.Ledger(self.store)
+        self.ledger = ledger.Ledger(self.store, self.state.parent / f"records-{self.environment}")
+        self.timer = Timer()
 
     def load(self, name: str, default=None):
         path = self.state / name
@@ -146,11 +166,10 @@ def prune(run: Run) -> None:
     _, releases = target(run)
     this = tuple(run.shard.split("/")) if run.shard and not run.args.rollback_to else None
     keep = {(lang, *this) for lang in langs} if this else set()
-    for shard, entry in releases.items():
+    records = run.ledger.get_many({s: e["release"] for s, e in releases.items() if tuple(s.split("/")) != this})
+    for shard, record in records.items():
         family, platform = shard.split("/")
-        if (family, platform) != this:
-            record = run.ledger.get(shard, entry["release"])
-            keep |= {(lang, family, platform) for lang in record["sitemap"] if lang in langs}
+        keep |= {(lang, family, platform) for lang in record["sitemap"] if lang in langs}
     for shard, new in ({} if run.args.rollback_to else new_releases(run)).items():
         family, platform = shard.split("/")
         keep = {k for k in keep if k[1:] != (family, platform)}
@@ -201,10 +220,24 @@ def shard_prepare(run: Run) -> None:
             shutil.copyfile(public / key, run.state / "family" / key)
     if not (run.state / "family" / page_key("en", family)).is_file():
         raise Stop("the build has no family page for this shard")
-    run.keep("listing-shard.json", run.store.listing())
+    run.timer.mark("copies")
+    keys = [p.relative_to(public).as_posix() for p in public.rglob("*") if p.is_file()]
+    folders = upload.folders(keys, run.shard, run.languages())
+    run.keep("folders-shard.json", folders)
+    run.keep("listing-shard.json", run.store.listing_in(folders))
+    run.timer.mark(f"listing {len(folders)} folders")
     write = scope(run, "shard")
     if page_key("en", run.shard) not in write:
         raise Stop("the build has no platform page for this shard")
+
+
+def shard_upload(run: Run) -> None:
+    """Send the files of the write list that differ from storage."""
+    if not run.publish:
+        return
+    keys = run.load("planned-shard.json")
+    sent = upload.upload(run.store, Path("public"), keys, run.load("listing-shard.json"), upload.matchers(CONFIG))
+    say(f"Uploaded {len(sent)} of {len(keys)} files; the rest already match.")
 
 
 def shard_verify(run: Run) -> None:
@@ -218,7 +251,11 @@ def shard_verify(run: Run) -> None:
         data = run.store.get(key)
         return data is None or plain(data) != plain((public / key).read_bytes())
 
-    wrong = [key for key, bad in zip(keys, parallel(differs, keys)) if bad]
+    # A matching checksum settles it. Anything else (hugo deploy compresses differently) is read and compared.
+    existing = run.store.listing_in(run.load("folders-shard.json"))
+    unsure = upload.differing(public, keys, existing, upload.matchers(CONFIG))
+    run.timer.mark(f"checksums, {len(unsure)} to read")
+    wrong = [key for key, bad in zip(unsure, parallel(differs, unsure)) if bad]
     if wrong:
         raise Stop(f"{len(wrong)} files did not arrive: {wrong[:10]}")
     pages = [f"{HOSTS[run.environment]}/{prefix(l)}{run.shard}/" for l in run.languages()
@@ -366,12 +403,14 @@ def publish(run: Run) -> None:
     new = {} if rollback else new_releases(run)
     if run.shard and not rollback and run.shard not in new:
         raise Stop(f"the state folder holds no release for {run.shard}")
-    records = {shard: run.ledger.get(shard, entry["release"]) for shard, entry in releases.items() if shard not in new}
+    records = run.ledger.get_many({s: e["release"] for s, e in releases.items() if s not in new})
     for shard, value in new.items():
         records[shard] = value["record"]
         releases[shard] = {"release": value["release"], "commit": value["commit"]}
 
+    run.timer.mark("builds and ledger records")
     composed = compose.compose(site, records, run.environment, {s: e["commit"] for s, e in releases.items()})
+    run.timer.mark("compose")
     listing = run.load("listing-publish.json")
     # A full run's shard jobs have uploaded their family pages already; rebuilt here they would lose their sidebar.
     # A rollback rewrites a family page only where the family gains or loses a platform, for the same reason.
@@ -389,13 +428,14 @@ def publish(run: Run) -> None:
         return key in planned or key in listing or run.store.head(key) is not None
 
     new_home, old_home, base_tags = {}, {}, {}
-    for lang in langs:
-        key = page_key(lang, "")
-        meta = run.store.head(key)
-        old_home[lang], base_tags[key] = text_of(run.store, key), meta["ETag"] if meta else None
+    home_keys = [page_key(lang, "") for lang in langs]
+    for lang, key, meta, text in zip(langs, home_keys, parallel(run.store.head, home_keys),
+                                     parallel(lambda k: text_of(run.store, k), home_keys)):
+        old_home[lang], base_tags[key] = text, meta["ETag"] if meta else None
         if (public / key).is_file():
             new_home[lang] = (public / key).read_text(encoding="utf-8")
     gone = set(base["shards"]) - set(releases)
+    run.timer.mark("home pages")
     report = published.gate_home(new_home, old_home, exists, run.environment, "" if rollback else run.shard,
                                  may_remove=gone)
     say("Home gate passed.\n" + "\n".join(
@@ -404,11 +444,21 @@ def publish(run: Run) -> None:
     check_sitemaps(run, composed, releases, exists,
                    {lang: published.links(html, run.environment) for lang, html in new_home.items()})
 
+    run.timer.mark("gates")
     files = {key: text.encode("utf-8") for key, text in composed.items()}
     files |= {key: (public / key).read_bytes() for key in write_home}
-    # A listed checksum that matches the new content needs no download (files stored uncompressed, like sitemaps).
-    unsure = [key for key, data in files.items() if listing.get(key) != hashlib.md5(data).hexdigest()]
+    # No download where the listing settles it: the stored bytes are the content itself, or the file is still what the
+    # last publish wrote and that publish had the same content.
+    known, digest = run.ledger.published(), {k: hashlib.sha256(v).hexdigest() for k, v in files.items()}
+
+    def settled(key):
+        entry = known.get(key)
+        return listing.get(key) == hashlib.md5(files[key]).hexdigest() or bool(
+            entry and entry == {"plain": digest[key], "etag": listing.get(key)})
+
+    unsure = [key for key in files if not settled(key)]
     live = dict(zip(unsure, parallel(run.store.get, unsure)))
+    run.timer.mark(f"downloading {len(unsure)} of {len(files)} files to compare")
     differing = {key: files[key] for key in unsure if live[key] is None or plain(live[key]) != plain(files[key])}
     for key, data in differing.items():
         run.candidate(key, plain(data))
@@ -429,13 +479,22 @@ def publish(run: Run) -> None:
     else:
         state = run.ledger.commit(base, run.ledger.put(ledger.SITE, site), {s: releases[s] for s in new})
     say(f"Ledger committed: version {state['number']}. If a later step fails, run publish again.")
+    run.timer.mark("ledger commit")
+
+    def note(etags):
+        run.ledger.note_published({k: {"plain": digest[k], "etag": etags[k]} for k in files if etags.get(k)})
+
     if not differing:
+        note(listing)
         return
     folder = run.state / f"snapshot-{state['number']}"
-    written = snapshot.publish(run.store, differing, listing, base_tags, folder)
+    written = snapshot.publish(run.store, differing, listing, base_tags, folder, live)
+    run.timer.mark(f"snapshot and upload of {len(written)} files")
     try:
-        purge.purge(purge.targets(run.environment, written))
-        check_content(run, written)
+        purge.purge(purge.targets(run.environment, list(written)))
+        run.timer.mark("purge")
+        check_content(run, list(written))
+        run.timer.mark("content check")
         links = {p for html in new_home.values() for p in published.links(html, run.environment)}
         entries = [u for key, text in composed.items() if key.endswith("/sitemap.xml")
                    for u in re.findall(r"<loc>([^<]+)</loc>", text)]
@@ -443,8 +502,10 @@ def publish(run: Run) -> None:
                           | set(random.sample(entries, min(2000, len(entries))))))
     except BaseException:
         snapshot.restore(run.store, folder)
-        purge.purge(purge.targets(run.environment, written))
+        purge.purge(purge.targets(run.environment, list(written)))
         raise
+    run.timer.mark("link check")
+    note(listing | written)
     say(f"Published {len(written)} files; content checked through the CDN and every home link answers 200.")
 
 
@@ -532,14 +593,16 @@ def audit_step(run: Run) -> None:
         say("Nothing was listed, so nothing was written.")
         return
     written = set(run.load(f"planned-{job}.json", [])) if run.publish else set()
-    changes = audit.changes(listing, run.store.listing())
+    folders = run.load("folders-shard.json", []) if job == "shard" else []
+    changes = audit.changes(listing, run.store.listing_in(folders) if folders else run.store.listing())
     outside = [k for k in sorted(changes) if not write_scope.allowed_change(k, written)]
     say(f"Audit ({job}): {len(changes)} objects changed; {len(outside)} outside the write list.")
     if outside:
         raise Stop(f"objects changed outside the write list: {outside[:30]}")
 
 
-STEPS = {"resolve": resolve, "prune": prune, "shard-prepare": shard_prepare, "shard-verify": shard_verify,
+STEPS = {"resolve": resolve, "prune": prune, "shard-prepare": shard_prepare, "shard-upload": shard_upload,
+         "shard-verify": shard_verify,
          "release": release, "plan": plan, "segments": segments, "publish": publish, "bootstrap": bootstrap,
          "verify": verify, "audit": audit_step}
 
@@ -559,7 +622,9 @@ def main(argv=None, store=None) -> int:
     args = parser.parse_args(argv)
     signal.signal(signal.SIGTERM, cancelled)
     try:
-        STEPS[args.step](Run(args, store))
+        run = Run(args, store)
+        STEPS[args.step](run)
+        run.timer.report(args.step)
     except Stop as error:
         print("::error title=Stopped::" + str(error).replace("\n", "%0A"))
         say(f"**Stopped:** {error}")

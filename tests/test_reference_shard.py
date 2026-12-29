@@ -6,6 +6,7 @@ Run from repo root:
 """
 
 import gzip
+import hashlib
 import io
 import json
 import sys
@@ -16,7 +17,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
-from reference_shard import audit, cli, ledger, llms_merge, published, purge, sitemap_merge, snapshot, write_scope  # noqa: E402
+from reference_shard import audit, cli, ledger, llms_merge, published, purge, sitemap_merge, snapshot, upload  # noqa: E402
+from reference_shard import write_scope  # noqa: E402
 from reference_shard.common import Stop, check_shard  # noqa: E402
 from reference_shard.store import S3Store  # noqa: E402
 
@@ -51,13 +53,24 @@ class FakeClient:
 
     def head_object(self, Bucket, Key):
         data, meta = self._find(Key)
-        return dict(meta, ETag=f'"{len(data)}-{hash(data)}"', Metadata=meta.get("Metadata", {}))
+        return dict(meta, ETag=f'"{hashlib.md5(data).hexdigest()}"', Metadata=meta.get("Metadata", {}))
 
     def get_object(self, Bucket, Key):
         return {"Body": io.BytesIO(self._find(Key)[0])}
 
     def get_object_acl(self, Bucket, Key):
         return {"Grants": [{"Grantee": {"URI": "x/AllUsers"}, "Permission": "READ"}]}
+
+    def list_objects_v2(self, Bucket, Prefix, Delimiter="", **_):
+        found, folders = [], set()
+        for key, (data, _) in sorted(self.objects.items()):
+            if key.startswith(Prefix):
+                rest = key[len(Prefix):]
+                if Delimiter and Delimiter in rest:
+                    folders.add(Prefix + rest.split(Delimiter)[0] + Delimiter)
+                else:
+                    found.append({"Key": key, "ETag": f'"{hashlib.md5(data).hexdigest()}"'})
+        return {"Contents": found, "CommonPrefixes": [{"Prefix": f} for f in sorted(folders)]}
 
     def put_object(self, Bucket, Key, Body, **meta):
         if Key == self.fail_put:
@@ -168,7 +181,7 @@ class Snapshot(Temp):
         store, client = store_with()
         client.add("index.html", old, ContentEncoding="gzip", Metadata={"md5chksum": "x"})
         changed = snapshot.publish(store, {"index.html": b"new home"}, {"index.html": "e"}, {}, self.dir)
-        self.assertEqual(changed, ["index.html"])
+        self.assertEqual(list(changed), ["index.html"])
         data, meta = client.objects["index.html"]
         self.assertEqual(gzip.decompress(data), b"new home")
         self.assertEqual((meta["ContentEncoding"], meta["ContentType"]), ("gzip", "text/html"))
@@ -286,6 +299,44 @@ class Purge(unittest.TestCase):
             purge.purge([(f"{BASE}/", True)], "key", refuse)
 
 
+class Upload(Temp):
+    RULES = ('[[deployment.matchers]]\npattern = "^.+\\\\.(js|css|svg)$"\ncacheControl = "max-age=9"\ngzip = true\n'
+             '[[deployment.matchers]]\npattern = "^.+\\\\.(html|json)$"\ngzip = true\n')
+
+    def rules(self):
+        tree(self.dir, {"site.toml": self.RULES})
+        return upload.matchers(self.dir / "site.toml")
+
+    def test_headers_follow_the_site_config_and_the_first_matcher_wins(self):
+        rules = self.rules()
+        raw, meta = upload.stored("css/a.css", b"body{}", rules)
+        self.assertEqual((meta["ContentType"], meta["ContentEncoding"], meta["CacheControl"]),
+                         ("text/css", "gzip", "max-age=9"))
+        self.assertEqual(gzip.decompress(raw), b"body{}")
+        self.assertEqual(meta["Metadata"]["md5chksum"], hashlib.md5(raw).hexdigest())
+        raw, meta = upload.stored("en/sitemap.xml", b"<x/>", rules)
+        self.assertEqual((raw, meta["ContentType"]), (b"<x/>", "application/rss+xml"))
+        self.assertNotIn("ContentEncoding", meta)
+        with self.assertRaises(Stop):
+            upload.stored("a.exe", b"", rules)
+
+    def test_only_the_folders_of_the_files_are_listed(self):
+        keys = ["imaging/go/index.html", "de/imaging/go/x/index.html", "imaging/go.md", "css/a.css", "index.html"]
+        self.assertEqual(upload.folders(keys, "imaging/go", LANGS),
+                         [("", "/"), ("css/", "/"), ("de/imaging/go/", ""), ("imaging/", "/"), ("imaging/go/", "")])
+
+    def test_only_what_differs_is_sent_and_a_second_run_sends_nothing(self):
+        public = tree(self.dir / "public", {"imaging/go/index.html": "new", "imaging/go/a.md": "same"})
+        store, client = store_with({"index.html": "home", "imaging/go/a.md": "same", "imaging/go/old.md": "kept"})
+        keys = ["imaging/go/a.md", "imaging/go/index.html"]
+        folders = upload.folders(keys, "imaging/go", LANGS)
+        sent = upload.upload(store, public, keys, store.listing_in(folders), self.rules())
+        self.assertEqual(sent, ["imaging/go/index.html"])
+        self.assertEqual(gzip.decompress(client.objects["imaging/go/index.html"][0]), b"new")
+        self.assertIn("imaging/go/old.md", client.objects)      # nothing is deleted
+        self.assertEqual(upload.upload(store, public, keys, store.listing_in(folders), self.rules()), [])
+
+
 class Sections(Temp):
     def test_folders_without_an_index_page_get_their_pages(self):
         every = tree(self.dir / "all", {"ar/html/python/Attr.md": "a", "ar/imaging/_index.md": "i",
@@ -317,7 +368,8 @@ class EndToEnd(Temp):
     """The steps in workflow order on a two-shard site: imaging/net is live, imaging/go is being added."""
 
     ENVIRONMENT, SITE = "production", BASE      # SITE: the host in sitemaps; LLM files always name production
-    CONFIG = 'disableLanguages = []\n[languages.en]\nweight = 1\n[languages.de]\nweight = 2\n'
+    CONFIG = ('disableLanguages = []\n[languages.en]\nweight = 1\n[languages.de]\nweight = 2\n'
+              "[[deployment.matchers]]\npattern = '^.+[.](html|json)$'\ngzip = true\n")
     HOME = '<a href="/imaging/">i</a><a href="/imaging/net/">n</a>'
     NEW_HOME = HOME + '<a href="/imaging/go/">g</a>'
     ROOT = "content/reference.aspose.org/"
@@ -344,7 +396,6 @@ class EndToEnd(Temp):
         self.store, self.client = store_with()
         for key, body in live.items():
             self.client.add(key, body)
-        self.client.list_objects_v2 = self.listing
 
     def urlset(self, *entries):
         return urlset(*entries).replace(f"<loc>{BASE}/", f"<loc>{self.SITE}/").replace(f'href="{BASE}/', f'href="{self.SITE}/')
@@ -364,9 +415,6 @@ class EndToEnd(Temp):
             tree(self.dir, {tree_root + p: "---\n---\n" for p in (
                 "en/_index.md", "en/imaging/_index.md", "en/imaging/go/_index.md", "en/imaging/net/_index.md",
                 "de/_index.md")} | {"configs/reference.aspose.org.toml": self.CONFIG})
-
-    def listing(self, Bucket, Prefix, Delimiter="", **_):
-        return {"Contents": [{"Key": k, "ETag": f'"{len(d)}-{hash(d)}"'} for k, (d, _) in self.client.objects.items()]}
 
     def step(self, name, publish=False, state="state", shard="imaging/go", code=0, extra=()):
         arguments = [name, "--environment", self.ENVIRONMENT, "--shard", shard, "--state", state, *extra]
@@ -393,10 +441,7 @@ class EndToEnd(Temp):
         self.build("public", {"imaging/go/index.html": "go", "media/logo.png": "newer logo",
                               "imaging/index.html": "family with the shard's sidebar"})
         self.step("shard-prepare", publish, state)
-        if publish:     # stands in for hugo deploy
-            for path in Path("public").rglob("*"):
-                if path.is_file():
-                    self.client.add(path.relative_to("public").as_posix(), path.read_bytes())
+        self.step("shard-upload", publish, state)
         self.step("shard-verify", publish, state)
         self.step("release", publish, state)
 
@@ -447,8 +492,14 @@ class EndToEnd(Temp):
 
             # publishing again changes nothing
             unchanged = self.objects(public_only=False)
+            read, real_get = [], self.client.get_object
+            self.client.get_object = lambda **call: read.append(call["Key"]) or real_get(**call)
             self.publish_job(True, "real", self.NEW_HOME)
+            self.client.get_object = real_get
             self.assertEqual(self.objects(public_only=False), unchanged)
+            # nothing changed, so no sitemap or LLM file is downloaded again (the home pages are, for the link gate)
+            self.assertEqual([k for k in read if k.endswith((".xml", ".txt", ".md", ".json"))
+                              and not k.startswith("_deploy-state/")], [])
 
             self.publish_job(True, "back", self.HOME, shard="", extra=("--rollback-to", "1"))
             after = self.objects()

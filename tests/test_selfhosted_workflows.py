@@ -110,7 +110,8 @@ class SelfHostedWorkflows(unittest.TestCase):
         for action in re.findall(r"uses: (actions/\S+)", jobs):
             self.assertRegex(action, r"@[0-9a-f]{40}$")
         self.assertEqual(jobs.count("pip install --require-hashes"), jobs.count("pip install"))
-        self.assertEqual(jobs.count("sha256sum -c"), jobs.count("wget "))
+        checked = re.findall(r"wget [^\n]*\n\s*echo [^\n]*\| sha256sum -c -\n", jobs)    # right after each download
+        self.assertEqual(len(checked), jobs.count("wget "))
 
     def test_status_checker_does_not_watch_them(self):
         self.assertNotIn("Self-hosted", read("deploy-status-checker.yml"))
