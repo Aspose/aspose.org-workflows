@@ -1,0 +1,113 @@
+"""The storage bucket. Only a clear "not found" means an object is absent; every other failure stops the run."""
+from __future__ import annotations
+
+import concurrent.futures as futures
+import gzip
+import hashlib
+import time
+
+from .common import BUCKETS, ENDPOINTS, Stop
+
+WORKERS = 24
+KEPT = ("ContentType", "ContentEncoding", "CacheControl", "ContentDisposition", "ContentLanguage")
+
+
+def plain(data: bytes) -> bytes:
+    """The deploy stores pages, styles and text files compressed (Content-Encoding: gzip)."""
+    return gzip.decompress(data) if data[:2] == b"\x1f\x8b" else data
+
+
+def parallel(function, items) -> list:
+    items = list(items)
+    with futures.ThreadPoolExecutor(WORKERS) as pool:
+        return list(pool.map(function, items))
+
+
+class S3Store:
+    def __init__(self, environment: str, client=None):
+        if client is None:
+            import boto3
+            from botocore.config import Config
+
+            client = boto3.client(
+                "s3", endpoint_url=ENDPOINTS[environment], region_name="us-east-1",
+                config=Config(max_pool_connections=WORKERS * 2, retries={"max_attempts": 5, "mode": "standard"},
+                              request_checksum_calculation="when_required",
+                              response_checksum_validation="when_required"))
+        self.client, self.bucket = client, BUCKETS[environment]
+
+    def _call(self, name: str, missing_ok: bool = False, then=None, **arguments):
+        for attempt in range(1, 6):
+            try:
+                reply = getattr(self.client, name)(Bucket=self.bucket, **arguments)
+                # reading a body is part of the attempt: a connection that breaks halfway is retried too
+                return then(reply) if then else reply
+            except Exception as error:
+                # a broken stream carries response=None, a connection error has no response at all
+                response = getattr(error, "response", None) or {}
+                code = str(response.get("Error", {}).get("Code", ""))
+                if missing_ok and code in ("404", "NoSuchKey", "NotFound"):
+                    return None
+                if attempt == 5:
+                    hint = (". Storage answers only from internal networks: is the VPN connected on the runner?"
+                            if code in ("403", "AccessDenied", "Forbidden") else "")
+                    raise Stop(f"storage {name} failed for {arguments.get('Key', '')!r}: {error}{hint}") from error
+                time.sleep(attempt * 3)
+
+    def listing(self) -> dict[str, str]:
+        """Every key in the bucket with its ETag. Top-level folders are listed side by side."""
+        def pages(folder: str, delimiter: str = ""):
+            token, found, folders = None, {}, []
+            while True:
+                extra = {"Delimiter": delimiter} if delimiter else {}
+                if token:
+                    extra["ContinuationToken"] = token
+                reply = self._call("list_objects_v2", Prefix=folder, **extra)
+                found.update({o["Key"]: o["ETag"].strip('"') for o in reply.get("Contents", [])})
+                folders += [p["Prefix"] for p in reply.get("CommonPrefixes", [])]
+                if not reply.get("IsTruncated"):
+                    return found, folders
+                token = reply["NextContinuationToken"]
+
+        result, folders = pages("", "/")
+        for found, _ in parallel(pages, folders):
+            result.update(found)
+        return result
+
+    def head(self, key: str) -> dict | None:
+        reply = self._call("head_object", missing_ok=True, Key=key)
+        if reply is None:
+            return None
+        meta = {name: reply[name] for name in KEPT if reply.get(name)}
+        meta["Metadata"] = dict(reply.get("Metadata", {}))
+        meta["ETag"] = reply["ETag"].strip('"')
+        return meta
+
+    def get(self, key: str) -> bytes | None:
+        """The stored bytes (still compressed where stored so), or None if there is no such object."""
+        return self._call("get_object", missing_ok=True, Key=key, then=lambda reply: reply["Body"].read())
+
+    def public_read(self, key: str) -> bool:
+        grants = self._call("get_object_acl", Key=key).get("Grants", [])
+        return any(g.get("Grantee", {}).get("URI", "").endswith("/AllUsers") and g.get("Permission") == "READ"
+                   for g in grants)
+
+    def put_raw(self, key: str, data: bytes, meta: dict, public: bool) -> None:
+        arguments = {name: meta[name] for name in KEPT if meta.get(name)}
+        arguments["Metadata"] = meta.get("Metadata", {})
+        if public:
+            arguments["ACL"] = "public-read"
+        self._call("put_object", Key=key, Body=data, **arguments)
+
+
+def text_of(store, key: str) -> str | None:
+    data = store.get(key)
+    return None if data is None else plain(data).decode("utf-8")
+
+
+def stored_form(data: bytes, template: dict) -> tuple[bytes, dict]:
+    """Encode new content the way the object it replaces (or one of its kind) is stored."""
+    raw = gzip.compress(data, mtime=0) if template.get("ContentEncoding") == "gzip" else data
+    meta = {name: value for name, value in template.items() if name != "ETag"}
+    meta["Metadata"] = dict(template.get("Metadata", {}), md5chksum=hashlib.md5(raw).hexdigest())
+    return raw, meta

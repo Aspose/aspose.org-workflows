@@ -1,0 +1,523 @@
+"""
+Checks on the one-shard deploy of reference.aspose.org (scripts/reference_shard), with a fake bucket.
+
+Run from repo root:
+    python -m pytest tests/test_reference_shard.py -v
+"""
+
+import gzip
+import io
+import json
+import sys
+import tempfile
+import unittest
+import urllib.error
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+
+from reference_shard import audit, cli, ledger, llms_merge, published, purge, sitemap_merge, snapshot, write_scope  # noqa: E402
+from reference_shard.common import Stop, check_shard  # noqa: E402
+from reference_shard.store import S3Store  # noqa: E402
+
+BASE = "https://reference.aspose.org"
+LANGS = ["en", "de"]
+
+
+class Error(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.response = {"Error": {"Code": code}}
+
+
+class FakeClient:
+    """The parts of the S3 client the store uses."""
+
+    def __init__(self, objects=None):
+        self.objects, self.broken, self.fail_put = {}, None, None
+        for key, data in (objects or {}).items():
+            self.add(key, data)
+
+    def add(self, key, data, **meta):
+        meta.setdefault("ContentType", "text/html")
+        self.objects[key] = (data if isinstance(data, bytes) else data.encode(), meta)
+
+    def _find(self, key):
+        if self.broken:
+            raise Error(self.broken)
+        if key not in self.objects:
+            raise Error("404")
+        return self.objects[key]
+
+    def head_object(self, Bucket, Key):
+        data, meta = self._find(Key)
+        return dict(meta, ETag=f'"{len(data)}-{hash(data)}"', Metadata=meta.get("Metadata", {}))
+
+    def get_object(self, Bucket, Key):
+        return {"Body": io.BytesIO(self._find(Key)[0])}
+
+    def get_object_acl(self, Bucket, Key):
+        return {"Grants": [{"Grantee": {"URI": "x/AllUsers"}, "Permission": "READ"}]}
+
+    def put_object(self, Bucket, Key, Body, **meta):
+        if Key == self.fail_put:
+            self.fail_put = None
+            raise Error("500")
+        meta.pop("ACL", None)
+        self.objects[Key] = (Body, meta)
+
+
+def store_with(objects=None):
+    client = FakeClient(objects)
+    store = S3Store("production", client=client)
+    return store, client
+
+
+def tree(root: Path, files: dict):
+    for name, body in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf-8")
+    return root
+
+
+class Temp(unittest.TestCase):
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.dir = Path(self._dir.name)
+        self.addCleanup(self._dir.cleanup)
+
+
+class Names(Temp):
+    def test_unknown_and_malformed_shards_stop(self):
+        content = tree(self.dir, {"en/imaging/go/_index.md": "---\n---\n"})
+        self.assertEqual(check_shard("imaging/go", content), ("imaging", "go"))
+        for bad in ("imaging/cobol", "imaging", "", "../x/y", "imaging/go; rm -rf /"):
+            with self.assertRaises(Stop, msg=bad):
+                check_shard(bad, content)
+
+
+class HomePages(Temp):
+    def content(self):
+        return tree(self.dir, {f"{lang}/{shard}/_index.md": "---\n---\n" for lang in LANGS
+                               for shard in ("imaging/go", "imaging/net", "diagram/net")}
+                    | {f"{lang}/{family}/_index.md": "---\n---\n" for lang in LANGS for family in ("imaging", "diagram")})
+
+    def test_prune_removes_unpublished_platforms_and_empty_families(self):
+        content = self.content()
+        published.prune(content, ["en"], {("en", "imaging", "go")})
+        self.assertTrue((content / "en/imaging/go/_index.md").is_file())
+        self.assertFalse((content / "en/imaging/net").exists())
+        self.assertFalse((content / "en/diagram").exists())
+        self.assertTrue((content / "de/diagram").exists())
+
+    def test_gate(self):
+        content = self.content()
+        new = {"en": '<a href="/imaging/go/">g</a><a href=/imaging/net/>n</a>'}
+        old = {"en": '<a href="/imaging/net/">n</a><a href="/gone/">x</a>'}
+        live = {"imaging/go/index.html", "imaging/net/index.html"}
+        report = published.gate_home(new, old, live.__contains__, "production", "imaging/go", content)
+        self.assertEqual(report["en"], {"added": ["/imaging/go/"], "removed": ["/gone/"]})
+        for broken in ({"en": '<a href="/imaging/go/">g</a>'},                               # a live link lost
+                       {"en": new["en"] + '<a href="/imaging/dart/">d</a>'},                # a dead link
+                       {"en": '<a href="/imaging/net/">n</a>'},                             # shard not linked
+                       {}):                                                                 # a language lost
+            with self.assertRaises(Stop, msg=str(broken)):
+                published.gate_home(broken, old, live.__contains__, "production", "imaging/go", content)
+        # a rollback may take away what it names, and nothing else
+        published.gate_home({"en": ""}, {"en": '<a href="/imaging/go/">g</a>'}, live.__contains__, "production", "",
+                            content, may_remove={"imaging/go"})
+        with self.assertRaises(Stop):
+            published.gate_home({"en": ""}, {"en": '<a href="/imaging/net/">n</a>'}, live.__contains__, "production",
+                                "", content, may_remove={"imaging/go"})
+
+
+class WriteList(Temp):
+    def test_shared_files_are_left_alone(self):
+        public = tree(self.dir, {
+            "imaging/go/index.html": "a", "de/imaging/go/probe/index.html": "a", "imaging/go.md": "a",
+            "imaging/net/index.html": "another shard", "imaging/index.xml": "feed", "llms.txt": "l",
+            "media/logo.png": "existing asset", "en.search.abc.js": "new asset", "robots.txt": "r",
+            "old/address/index.html": '<meta http-equiv="refresh" content="0; url=/imaging/go/">'})
+        existing = {"media/logo.png": "1", "imaging/index.xml": "2"}
+        write, skipped = write_scope.split(public, "shard", "imaging/go", existing, LANGS)
+        self.assertEqual(sorted(write), ["de/imaging/go/probe/index.html", "en.search.abc.js", "imaging/go.md",
+                                         "imaging/go/index.html", "old/address/index.html"])
+        self.assertIn("media/logo.png", skipped)
+        self.assertIn("imaging/index.xml", skipped)
+
+    def test_home_job(self):
+        public = tree(self.dir, {"index.html": "h", "de/index.html": "h", "de/404.html": "n",
+                                 "imaging/index.html": "f", "imaging/index.xml": "feed", "ai-agents/index.html": "a",
+                                 "sitemap.xml": "s"})
+        write, _ = write_scope.split(public, "home", "imaging/go", {"imaging/index.xml": "x", "index.html": "y"}, LANGS,
+                                     {"imaging"})
+        self.assertEqual(sorted(write), ["ai-agents/index.html", "de/404.html", "de/index.html", "imaging/index.html",
+                                         "index.html"])
+
+    def test_audit_allows_only_written_keys_and_the_ledger(self):
+        changed = audit.changes({"a": "1", "b": "1", "c": "1"}, {"a": "1", "b": "2", "d": "1",
+                                                                  "_deploy-state/current.json": "1"})
+        self.assertEqual(changed, {"b", "c", "d", "_deploy-state/current.json"})
+        self.assertEqual([k for k in sorted(changed) if not write_scope.allowed_change(k, {"b", "d"})], ["c"])
+
+
+class Snapshot(Temp):
+    def test_publish_keeps_headers_and_restore_is_byte_exact(self):
+        old = gzip.compress(b"old home", mtime=0)
+        store, client = store_with()
+        client.add("index.html", old, ContentEncoding="gzip", Metadata={"md5chksum": "x"})
+        changed = snapshot.publish(store, {"index.html": b"new home"}, {"index.html": "e"}, {}, self.dir)
+        self.assertEqual(changed, ["index.html"])
+        data, meta = client.objects["index.html"]
+        self.assertEqual(gzip.decompress(data), b"new home")
+        self.assertEqual((meta["ContentEncoding"], meta["ContentType"]), ("gzip", "text/html"))
+        snapshot.restore(store, self.dir)
+        self.assertEqual(client.objects["index.html"][0], old)
+
+    def test_a_second_save_keeps_the_first_copy(self):
+        store, client = store_with({"a.txt": "first"})
+        snapshot.save(store, ["a.txt"], self.dir)
+        client.add("a.txt", "half written")
+        snapshot.save(store, ["a.txt"], self.dir)
+        snapshot.restore(store, self.dir)
+        self.assertEqual(client.objects["a.txt"][0], b"first")
+
+    def test_nothing_is_written_if_the_file_moved_on(self):
+        store, client = store_with({"a.txt": "live"})
+        with self.assertRaises(Stop):
+            snapshot.publish(store, {"a.txt": b"new"}, {}, {"a.txt": "stale-etag"}, self.dir)
+        self.assertEqual(client.objects["a.txt"][0], b"live")
+
+    def test_a_failed_write_puts_everything_back(self):
+        import time
+        original, time.sleep = time.sleep, lambda s: None
+        self.addCleanup(setattr, time, "sleep", original)
+        store, client = store_with({"a.txt": "a", "b.txt": "b"})
+        client.fail_put = "b.txt"
+        client.put_object, real = (lambda **kw: (_ for _ in ()).throw(Error("500"))
+                                   if kw["Body"] == b"B" else real(**kw)), client.put_object
+        with self.assertRaises(Stop):
+            snapshot.publish(store, {"a.txt": b"A", "b.txt": b"B"}, {}, {}, self.dir)
+        self.assertEqual((client.objects["a.txt"][0], client.objects["b.txt"][0]), (b"a", b"b"))
+
+
+def url(path, date="2026-01-01", alternates=()):
+    links = "".join(f'<xhtml:link rel="alternate" hreflang="x" href="{BASE}/{a}"/>' for a in alternates)
+    return f"<url><loc>{BASE}/{path}</loc><lastmod>{date}</lastmod>{links}</url>"
+
+
+def urlset(*entries):
+    return '<?xml version="1.0"?><urlset xmlns="x">' + "".join(entries) + "</urlset>"
+
+
+def exists_in(*paths):
+    keys = {p + "index.html" for p in paths}
+    return keys.__contains__
+
+
+class Sitemap(Temp):
+    TEXT = urlset(url("imaging/"), url("imaging/go/"), url("imaging/net/"))
+    EMPTY = {"added": [], "updated": [], "removed_outside": []}
+
+    def content(self):
+        return tree(self.dir, {"en/imaging/_index.md": "---\n---\n", "en/imaging/go/_index.md": "---\n---\n",
+                               "en/imaging/net/_index.md": "---\n---\n", "en/imaging/net/Old.md": "---\ndraft: true\n---\n",
+                               "en/diagram/net/_index.md": "---\n---\n"})
+
+    def test_complete_passes_and_a_missing_or_extra_entry_fails(self):
+        exists = exists_in("imaging/", "imaging/go/", "imaging/net/")
+        content = self.content()
+
+        def verify(text):
+            return sitemap_merge.verify("en", "production", text, content, "imaging/go", exists, self.EMPTY,
+                                        {"imaging/go"})
+
+        self.assertEqual((verify(self.TEXT)["listed"], verify(self.TEXT)["in_content_not_deployed"]), (3, 2))
+        for broken in (self.TEXT.replace(url("imaging/net/"), ""),
+                       self.TEXT.replace("</urlset>", url("nowhere/") + "</urlset>")):
+            with self.assertRaises(Stop):
+                verify(broken)
+
+    def test_expected_pages_follow_the_content_rules(self):
+        content = tree(self.dir, {"de/imaging/go/Image Probe.md": "---\n---\n",
+                                  "de/imaging/go/Value.md": "---\n_build:\n  list: never\n---\n"})
+        self.assertEqual(sitemap_merge.expected_keys(content, "de"),
+                         {"de/imaging/index.html", "de/imaging/go/index.html", "de/imaging/go/image-probe/index.html"})
+
+
+def block(path, body="text"):
+    return f"# T\nURL: {BASE}/{path}\n{body}"
+
+
+def bullet(path, text="d"):
+    return f"- [T]({BASE}/{path}llms.txt): {text}"
+
+
+class Llms(Temp):
+    KNOWN = {"imaging/go", "imaging/net", "imaging/typescript", "diagram/net"}
+
+    def test_unpublished_platforms_leave_list_lines_and_inline_links(self):
+        hidden = llms_merge.Published({"imaging/net"}, self.KNOWN, "production")
+        text = (f"- [F]({BASE}/diagram/): d\n  - Platforms: [N]({BASE}/diagram/net/)\n"
+                f"- [F]({BASE}/imaging/): i\n  - Platforms: [N]({BASE}/imaging/net/), [T]({BASE}/imaging/typescript/)")
+        self.assertEqual(llms_merge.filter_lines(text, hidden),
+                         f"- [F]({BASE}/imaging/): i\n  - Platforms: [N]({BASE}/imaging/net/)")
+
+    def test_round_trip_failure_stops(self):
+        with self.assertRaises(Stop):
+            llms_merge.split_full("junk\n" + block("a/"), "production")
+
+
+class Purge(unittest.TestCase):
+    def test_home_urls_are_exact_and_the_family_is_one_prefix(self):
+        keys = ["index.html", "de/index.html", "imaging/index.html", "llms.txt"]
+        found = dict(purge.targets("production", keys, "imaging/go", LANGS))
+        self.assertEqual(found, {f"{BASE}/": True, f"{BASE}/de/": True, f"{BASE}/llms.txt": True,
+                                 f"{BASE}/imaging/*": False, f"{BASE}/de/imaging/*": False})
+
+    def test_a_refused_purge_stops(self):
+        def refuse(request, timeout):
+            raise urllib.error.HTTPError(request.full_url, 403, "no", {}, None)
+        import time
+        original, time.sleep = time.sleep, lambda s: None
+        self.addCleanup(setattr, time, "sleep", original)
+        with self.assertRaises(Stop):
+            purge.purge([(f"{BASE}/", True)], "key", refuse)
+
+
+class Sections(Temp):
+    def test_folders_without_an_index_page_get_their_pages(self):
+        every = tree(self.dir / "all", {"ar/html/python/Attr.md": "a", "ar/imaging/_index.md": "i",
+                                        "ar/imaging/net/Probe.md": "p", "ar/note/_index.md": "n",
+                                        "ar/note/rust/_index.md": "r", "ar/note/rust/Page.md": "x"})
+        content = tree(self.dir / "some", {"ar/imaging/_index.md": "i", "ar/note/_index.md": "n",
+                                           "ar/note/rust/_index.md": "r"})
+        added = published.complete_sections(content, every, ["ar", "de"])
+        self.assertEqual([Path(f).relative_to(content).as_posix() for f in added],
+                         ["ar/html/python/Attr.md", "ar/imaging/net/Probe.md"])
+        self.assertTrue((content / "ar/html/python/Attr.md").is_file())
+        self.assertTrue((content / "ar/imaging/net/Probe.md").is_file())
+        self.assertFalse((content / "ar/note/rust/Page.md").exists())
+
+        # an unpublished platform without an index page is still left out
+        published.prune(content, ["ar"], {("ar", "html", "python")})
+        self.assertTrue((content / "ar/html/python/Attr.md").is_file())
+        self.assertFalse((content / "ar/imaging/net").exists())
+
+    def test_added_pages_go_out_again(self):
+        every = tree(self.dir / "all", {"ar/html/python/Attr.md": "a", "ar/note/_index.md": "n"})
+        content = tree(self.dir / "some", {"ar/note/_index.md": "n"})
+        published.remove_added(published.complete_sections(content, every, ["ar"]))
+        self.assertFalse((content / "ar/html").exists())
+        self.assertTrue((content / "ar/note/_index.md").is_file())
+
+
+class EndToEnd(Temp):
+    """The steps in workflow order on a two-shard site: imaging/net is live, imaging/go is being added."""
+
+    ENVIRONMENT, SITE = "production", BASE      # SITE: the host in sitemaps; LLM files always name production
+    CONFIG = 'disableLanguages = []\n[languages.en]\nweight = 1\n[languages.de]\nweight = 2\n'
+    HOME = '<a href="/imaging/">i</a><a href="/imaging/net/">n</a>'
+    NEW_HOME = HOME + '<a href="/imaging/go/">g</a>'
+    ROOT = "content/reference.aspose.org/"
+
+    def setUp(self):
+        super().setUp()
+        import os
+        previous = os.getcwd()
+        os.chdir(self.dir)
+        self.addCleanup(os.chdir, previous)
+        self.checkout()
+        index = "".join(f"<sitemap><loc>{self.SITE}/{l}/sitemap.xml</loc><lastmod>2026-01-01</lastmod></sitemap>"
+                        for l in LANGS)
+        self.index = f"<sitemapindex>{index}</sitemapindex>"
+        net = bullet("imaging/net/")
+        live = {
+            "index.html": self.HOME, "de/index.html": "de", "imaging/index.html": "f", "imaging/net/index.html": "n",
+            "llms.txt": self.root_index(net),
+            "llms-full.txt": self.full(block("imaging/net/")), "imaging/llms.txt": self.family(net),
+            "imaging/net/llms.txt": "x", "imaging.md": "m", "imaging.txt": "m", "index.md": "m", "index.txt": "m",
+            "llms-manifest.json": json.dumps({"files": ["imaging.md", "imaging/net.md"]}),
+            "en/sitemap.xml": self.urlset(url(""), url("imaging/"), url("imaging/net/")), "de/sitemap.xml": self.urlset(url("de/")),
+            "sitemap.xml": self.index, "media/logo.png": "logo"}
+        self.store, self.client = store_with()
+        for key, body in live.items():
+            self.client.add(key, body)
+        self.client.list_objects_v2 = self.listing
+
+    def urlset(self, *entries):
+        return urlset(*entries).replace(f"<loc>{BASE}/", f"<loc>{self.SITE}/").replace(f'href="{BASE}/', f'href="{self.SITE}/')
+
+    def root_index(self, *lines):
+        return "\n\n## ".join(["# Site", "Aspose.Imaging\n" + "\n".join([bullet("imaging/"), *lines])])
+
+    def family(self, *lines):
+        return "\n".join(["# F", "", "## Products", *lines, "", "## Pages", "- p"])
+
+    def full(self, *platforms):
+        return llms_merge.SEPARATOR.join([block("", f"- [F]({BASE}/imaging/): i"), block("imaging/", "f"), *platforms])
+
+    def checkout(self):
+        """Every job starts from a fresh checkout; prune() deletes from it."""
+        for tree_root in (self.ROOT, "all/" + self.ROOT):
+            tree(self.dir, {tree_root + p: "---\n---\n" for p in (
+                "en/_index.md", "en/imaging/_index.md", "en/imaging/go/_index.md", "en/imaging/net/_index.md",
+                "de/_index.md")} | {"configs/reference.aspose.org.toml": self.CONFIG})
+
+    def listing(self, Bucket, Prefix, Delimiter="", **_):
+        return {"Contents": [{"Key": k, "ETag": f'"{len(d)}-{hash(d)}"'} for k, (d, _) in self.client.objects.items()]}
+
+    def step(self, name, publish=False, state="state", shard="imaging/go", code=0, extra=()):
+        arguments = [name, "--environment", self.ENVIRONMENT, "--shard", shard, "--state", state, *extra]
+        self.assertEqual(cli.main(arguments + (["--publish"] if publish else []), self.store), code, name)
+
+    def build(self, folder, files):
+        import shutil
+        shutil.rmtree(folder, ignore_errors=True)
+        tree(Path(folder), files)
+
+    def builds(self, sitemap, llms):
+        self.build("public-sitemap", sitemap | {"sitemap.xml": self.index})
+        self.build("llms-output/reference.aspose.org", llms)
+
+    def release_job(self, publish, state):
+        go = bullet("imaging/go/")
+        self.checkout()
+        self.builds({"en/sitemap.xml": self.urlset(url("imaging/go/")), "de/sitemap.xml": self.urlset(url("de/"))},
+                    {"imaging/go/llms.txt": "g", "imaging/go.md": "g", "llms.txt": self.root_index(go),
+                     "llms-full.txt": self.full(block("imaging/go/")), "imaging/llms.txt": self.family(go),
+                     "llms-manifest.json": json.dumps({"files": ["imaging/go.md"]})})
+        self.step("resolve", publish, state)
+        self.step("prune", publish, state)
+        self.build("public", {"imaging/go/index.html": "go", "media/logo.png": "newer logo",
+                              "imaging/index.html": "family with the shard's sidebar"})
+        self.step("shard-prepare", publish, state)
+        if publish:     # stands in for hugo deploy
+            for path in Path("public").rglob("*"):
+                if path.is_file():
+                    self.client.add(path.relative_to("public").as_posix(), path.read_bytes())
+        self.step("shard-verify", publish, state)
+        self.step("release", publish, state)
+
+    def publish_job(self, publish, state, home, shard="imaging/go", extra=(), code=0):
+        net, go = bullet("imaging/net/"), bullet("imaging/go/")
+        self.checkout()
+        self.builds({"en/sitemap.xml": self.urlset(url(""), url("imaging/")), "de/sitemap.xml": self.urlset(url("de/"))},
+                    {"llms.txt": self.root_index(go, net), "llms-full.txt": self.full(), "index.md": "m",
+                     "index.txt": "m", "imaging.md": "m", "imaging.txt": "m", "imaging/llms.txt": self.family(go, net),
+                     "llms-manifest.json": json.dumps({"files": ["imaging.md"]})})
+        for name in ("plan", "segments", "prune"):
+            self.step(name, publish, state, shard, extra=extra)
+        self.build("public", {"index.html": home, "de/index.html": "de", "imaging/index.html": "family"})
+        self.step("publish", publish, state, shard, code=code, extra=extra)
+        self.step("audit", publish, state, shard, extra=extra)
+
+    def objects(self, public_only=True):
+        return {k: v[0] for k, v in self.client.objects.items() if not (public_only and k.startswith("_deploy-state/"))}
+
+    def run_all(self):
+        self.step("bootstrap", publish=True, state="boot", shard="")
+        before = self.objects()
+
+        self.release_job(False, "dry")
+        self.publish_job(False, "dry", self.NEW_HOME)
+        self.assertEqual(self.objects(), before)
+        self.assertIn(b"/imaging/go/", Path("dry/candidates/index.html").read_bytes())
+        self.assertIn(b"imaging/go/", Path("dry/candidates/en/sitemap.xml").read_bytes())
+
+        self.release_job(True, "real")
+        self.publish_job(True, "real", self.NEW_HOME)
+        after = self.objects()
+        for key in ("index.html", "en/sitemap.xml", "llms.txt", "llms-full.txt", "imaging/llms.txt"):
+            self.assertIn(b"imaging/go/", after[key], key)
+            self.assertIn(b"imaging/net/", after[key], key)
+        self.assertEqual(after["media/logo.png"], b"logo")
+        self.assertIn(b"sidebar", after["imaging/index.html"])     # from the shard's build, not the home build
+        self.step("verify", state="check", shard="")
+        return before
+
+    def test_bootstrap_dry_run_publish_and_rollback(self):
+        from unittest import mock
+        with mock.patch.object(cli, "check_urls"), mock.patch.object(cli, "check_content"), \
+                mock.patch.object(purge, "purge"):
+            before = self.run_all()
+            published_state = ledger.Ledger(self.store).state()
+            self.assertEqual(sorted(published_state["shards"]), ["imaging/go", "imaging/net"])
+
+            # publishing again changes nothing
+            unchanged = self.objects(public_only=False)
+            self.publish_job(True, "real", self.NEW_HOME)
+            self.assertEqual(self.objects(public_only=False), unchanged)
+
+            self.publish_job(True, "back", self.HOME, shard="", extra=("--rollback-to", "1"))
+            after = self.objects()
+            self.assertEqual(after["imaging/index.html"], b"family")     # rebuilt: imaging lost a platform
+            for key in ("index.html", "en/sitemap.xml", "llms.txt", "llms-full.txt", "imaging/llms.txt"):
+                self.assertNotIn(b"imaging/go/", after[key], key)
+                self.assertIn(b"imaging/net/", after[key], key)
+            self.assertEqual(sorted(ledger.Ledger(self.store).state()["shards"]), ["imaging/net"])
+
+    def test_a_full_run_records_each_shard_then_composes_from_the_ledger(self):
+        from unittest import mock
+        with mock.patch.object(cli, "check_urls"), mock.patch.object(cli, "check_content"), \
+                mock.patch.object(purge, "purge"):
+            self.step("bootstrap", publish=True, state="boot", shard="")
+            for shard in ("imaging/go", "imaging/net"):     # each matrix job builds, deploys and records
+                line = bullet(shard + "/")
+                self.checkout()
+                self.builds({"en/sitemap.xml": self.urlset(url(shard + "/")), "de/sitemap.xml": self.urlset(url("de/"))},
+                            {"llms.txt": self.root_index(line), "llms-full.txt": self.full(block(shard + "/")),
+                             "imaging/llms.txt": self.family(line),
+                             "llms-manifest.json": json.dumps({"files": [shard + ".md"]})})
+                self.build("public", {shard + "/index.html": shard})
+                self.client.add(shard + "/index.html", shard)
+                self.step("release", True, "full", shard=shard)
+            self.publish_job(True, "full", self.NEW_HOME, shard="")
+            state = ledger.Ledger(self.store).state()
+            self.assertEqual(sorted(state["shards"]), ["imaging/go", "imaging/net"])
+            self.assertNotEqual(state["shards"]["imaging/net"]["commit"], "bootstrap")
+            self.assertIn(b"imaging/go/", self.objects()["en/sitemap.xml"])
+            self.assertEqual(self.objects()["imaging/index.html"], b"f")     # the shard jobs' page stays
+            self.step("verify", state="check", shard="")
+
+    def test_a_failed_check_after_upload_restores_the_old_files(self):
+        from unittest import mock
+        with mock.patch.object(cli, "check_urls"), mock.patch.object(purge, "purge"):
+            with mock.patch.object(cli, "check_content"):
+                self.step("bootstrap", publish=True, state="boot", shard="")
+                self.release_job(True, "real")
+            before = self.objects()
+            with mock.patch.object(cli, "check_content", side_effect=Stop("stale")):
+                self.publish_job(True, "real", self.NEW_HOME, code=1)
+            self.assertEqual({k: self.objects()[k] for k in before}, before)
+
+    def test_a_cancel_during_upload_restores_the_old_files(self):
+        from unittest import mock
+        with mock.patch.object(cli, "check_urls"), mock.patch.object(cli, "check_content"), \
+                mock.patch.object(purge, "purge"):
+            self.step("bootstrap", publish=True, state="boot", shard="")
+            self.release_job(True, "real")
+            before = self.objects()
+            real = self.client.put_object
+
+            def cancel_once(**call):
+                if call["Key"] == "llms-full.txt":
+                    self.client.put_object = real
+                    raise KeyboardInterrupt
+                return real(**call)
+
+            self.client.put_object = cancel_once
+            with self.assertRaises(KeyboardInterrupt):
+                self.publish_job(True, "real", self.NEW_HOME)
+            self.assertEqual({k: self.objects()[k] for k in before}, before)
+
+
+class EndToEndOnStaging(EndToEnd):
+    """Sitemaps name the staging host, the LLM files the production one."""
+
+    ENVIRONMENT, SITE = "staging", "https://reference-qa.aspose.org"
+
+
+if __name__ == "__main__":
+    unittest.main()

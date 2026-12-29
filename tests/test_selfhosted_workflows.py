@@ -29,9 +29,18 @@ def concurrency_group(text):
     return re.search(r"^concurrency:\n  group: (.+)$", text, re.M).group(1)
 
 
+ONE_SHARD = "# --- one-shard run"   # selfhosted-reference only: jobs the hosted workflow has no twin of
+
+
+def full_run(text):
+    """The full run as the hosted workflow has it: without the ledger steps and job added for one-shard runs."""
+    text = text.split(ONE_SHARD)[0].split("\n  compose-full:")[0]
+    return re.sub(r"(?m)^      - name: Build the sitemap entries of this shard\n(?:(?!      - ).*\n|\n)*", "", text)
+
+
 def hugo_commands(text):
-    """Every `hugo --...` / `hugo deploy ...` invocation, in order."""
-    return re.findall(r"^\s*(hugo (?:--|deploy ).*)$", text, re.M)
+    """Every `hugo --...` / `hugo deploy ...` invocation of the full run, in order."""
+    return re.findall(r"^\s*(hugo (?:--|deploy ).*)$", full_run(text), re.M)
 
 
 class SelfHostedWorkflows(unittest.TestCase):
@@ -62,6 +71,46 @@ class SelfHostedWorkflows(unittest.TestCase):
             self.assertEqual(set(version.findall(own)), set(version.findall(hosted)), site)
             self.assertTrue(hugo_commands(hosted), site)
             self.assertEqual(hugo_commands(own), hugo_commands(hosted), site)
+
+    def test_one_shard_jobs_never_force_or_delete(self):
+        own = read("selfhosted-reference.aspose.org.yml")
+        shard_jobs = own.split(ONE_SHARD)[1].split("\n  cleanup:")[0]
+        self.assertNotIn("--force", shard_jobs.replace("No --force", ""))
+        self.assertEqual(shard_jobs.count("hugo deploy "), 1)
+        self.assertIn("--maxDeletes 0", shard_jobs)
+
+    def test_one_shard_builds_use_the_full_run_flags(self):
+        own = read("selfhosted-reference.aspose.org.yml")
+        # the full run's use of each segment, plus the shard jobs': the shard and the site each get their own sitemap
+        for segment, uses in (("shared", 3), ("sitemap", 5), ("target", 2)):
+            self.assertEqual(own.count(f'--renderSegments "{segment}"'), uses, segment)
+
+    def test_the_shard_build_renders_the_family_page_like_the_full_run(self):
+        own = read("selfhosted-reference.aspose.org.yml")
+        self.assertIn('path = "{/%s,/%s/%s,/%s/%s/**}"', own.split(ONE_SHARD)[0])
+        self.assertIn('path = "{/%s,/%s,/%s/**}"\\n\' "${SHARD%/*}" "$SHARD" "$SHARD"', own.split(ONE_SHARD)[1])
+
+    def test_full_run_jobs_are_off_for_a_shard(self):
+        own = full_run(read("selfhosted-reference.aspose.org.yml"))
+        guard = ("&& !github.event.inputs.shard && !github.event.inputs.rollback_to && "
+                 "github.event.inputs.ledger == 'none'")
+        self.assertEqual(own.count(guard), 2)
+
+    def test_recording_never_fails_a_full_deploy(self):
+        own = read("selfhosted-reference.aspose.org.yml")
+        shard_job = own.split("\n  deploy-content:")[1].split("\n  deploy-shared:")[0]
+        after = shard_job.split("to Ceph (staging)")[1]
+        steps = [s for s in re.split(r"(?m)^      - ", after)[1:] if "Warn that the release" not in s]
+        self.assertEqual(len(steps), 6)
+        for step in steps:
+            self.assertIn("continue-on-error: true", step, step.splitlines()[0])
+
+    def test_the_shard_jobs_pin_what_they_download(self):
+        jobs = read("selfhosted-reference.aspose.org.yml").split(ONE_SHARD)[1].split("\n  cleanup:")[0]
+        for action in re.findall(r"uses: (actions/\S+)", jobs):
+            self.assertRegex(action, r"@[0-9a-f]{40}$")
+        self.assertEqual(jobs.count("pip install --require-hashes"), jobs.count("pip install"))
+        self.assertEqual(jobs.count("sha256sum -c"), jobs.count("wget "))
 
     def test_status_checker_does_not_watch_them(self):
         self.assertNotIn("Self-hosted", read("deploy-status-checker.yml"))
