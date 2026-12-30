@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 from reference_shard import audit, cli, inventory, ledger, llms_merge, published, purge, sitemap_merge, snapshot, upload  # noqa: E402
 from reference_shard import write_scope  # noqa: E402
 from reference_shard.common import Stop, check_shard  # noqa: E402
-from reference_shard.store import S3Store  # noqa: E402
+from reference_shard.store import S3Store, plain  # noqa: E402
 
 BASE = "https://reference.aspose.org"
 LANGS = ["en", "de"]
@@ -72,6 +72,13 @@ class FakeClient:
                 else:
                     found.append({"Key": key, "ETag": f'"{hashlib.md5(data).hexdigest()}"'})
         return {"Contents": found, "CommonPrefixes": [{"Prefix": f} for f in sorted(folders)]}
+
+    def copy_object(self, Bucket, Key, CopySource, MetadataDirective="COPY", **meta):
+        data, kept = self._find(CopySource["Key"])
+        if MetadataDirective == "COPY":
+            self.objects[Key] = (data, dict(kept))
+        else:
+            self.put_object(Bucket=Bucket, Key=Key, Body=data, **meta)
 
     def put_object(self, Bucket, Key, Body, **meta):
         if Key == self.fail_put:
@@ -181,7 +188,7 @@ class Snapshot(Temp):
         old = gzip.compress(b"old home", mtime=0)
         store, client = store_with()
         client.add("index.html", old, ContentEncoding="gzip", Metadata={"md5chksum": "x"})
-        changed = snapshot.publish(store, {"index.html": b"new home"}, {"index.html": "e"}, {}, self.dir, [])
+        changed = snapshot.publish(store, {"index.html": b"new home"}, {}, self.dir, [])
         self.assertEqual(list(changed), ["index.html"])
         data, meta = client.objects["index.html"]
         self.assertEqual(gzip.decompress(data), b"new home")
@@ -200,7 +207,7 @@ class Snapshot(Temp):
     def test_nothing_is_written_if_the_file_moved_on(self):
         store, client = store_with({"a.txt": "live"})
         with self.assertRaises(Stop):
-            snapshot.publish(store, {"a.txt": b"new"}, {}, {"a.txt": "stale-etag"}, self.dir, [])
+            snapshot.publish(store, {"a.txt": b"new"}, {"a.txt": "stale-etag"}, self.dir, [])
         self.assertEqual(client.objects["a.txt"][0], b"live")
 
     def test_a_failed_write_puts_everything_back(self):
@@ -212,7 +219,7 @@ class Snapshot(Temp):
         client.put_object, real = (lambda **kw: (_ for _ in ()).throw(Error("500"))
                                    if kw["Body"] == b"B" else real(**kw)), client.put_object
         with self.assertRaises(Stop):
-            snapshot.publish(store, {"a.txt": b"A", "b.txt": b"B"}, {}, {}, self.dir, [])
+            snapshot.publish(store, {"a.txt": b"A", "b.txt": b"B"}, {}, self.dir, [])
         self.assertEqual((client.objects["a.txt"][0], client.objects["b.txt"][0]), (b"a", b"b"))
 
 
@@ -228,6 +235,32 @@ def urlset(*entries):
 def exists_in(*paths):
     keys = {p + "index.html" for p in paths}
     return keys.__contains__
+
+
+class Compressed(Temp):
+    def test_a_sitemap_stored_plain_is_rewritten_compressed_once_without_downloading_it(self):
+        store, client = store_with({"en/sitemap.xml": "<x/>"})
+        etag = store.head("en/sitemap.xml")["ETag"]
+        self.assertFalse(cli.same_as_live("en/sitemap.xml", b"<x/>", etag, {}))
+        read = []
+        real = client.get_object
+        client.get_object = lambda **call: read.append(call["Key"]) or real(**call)
+        written = snapshot.publish(store, {"en/sitemap.xml": b"<x/>"}, {}, self.dir, [])
+        self.assertEqual((list(written), read), (["en/sitemap.xml"], []))
+        data, meta = client.objects["en/sitemap.xml"]
+        self.assertEqual((gzip.decompress(data), meta["ContentEncoding"]), (b"<x/>", "gzip"))
+        self.assertTrue(cli.same_as_live("en/sitemap.xml", b"<x/>", written["en/sitemap.xml"], {}))
+        self.assertEqual(snapshot.publish(store, {"en/sitemap.xml": b"<x/>"}, {}, self.dir / "again", []), {})
+        snapshot.restore(store, self.dir)
+        self.assertEqual(client.objects["en/sitemap.xml"][0], b"<x/>")
+        self.assertNotIn("ContentEncoding", client.objects["en/sitemap.xml"][1])
+
+    def test_records_decide_and_only_the_unknown_is_read(self):
+        record = {"a.txt": {"plain": hashlib.sha256(b"old").hexdigest(), "etag": "e1"}}
+        self.assertTrue(cli.same_as_live("a.txt", b"old", "e1", record))
+        self.assertFalse(cli.same_as_live("a.txt", b"new", "e1", record))
+        self.assertFalse(cli.same_as_live("a.txt", b"new", None, record))
+        self.assertIsNone(cli.same_as_live("a.txt", b"new", "e2", record))
 
 
 class Sitemap(Temp):
@@ -316,8 +349,8 @@ class Upload(Temp):
         self.assertEqual(gzip.decompress(raw), b"body{}")
         self.assertEqual(meta["Metadata"]["md5chksum"], hashlib.md5(raw).hexdigest())
         raw, meta = upload.stored("en/sitemap.xml", b"<x/>", rules)
-        self.assertEqual((raw, meta["ContentType"]), (b"<x/>", "application/rss+xml"))
-        self.assertNotIn("ContentEncoding", meta)
+        self.assertEqual((gzip.decompress(raw), meta["ContentType"], meta["ContentEncoding"]),
+                         (b"<x/>", "application/rss+xml", "gzip"))
         with self.assertRaises(Stop):
             upload.stored("a.exe", b"", rules)
 
@@ -339,27 +372,22 @@ class Upload(Temp):
 
 
 class ContentCheck(Temp):
-    def test_large_files_are_checked_by_size_without_downloading_them(self):
-        store, client = store_with({"en/sitemap.xml": "x" * 100, "note.txt": "small"})
-        asked, fetched = [], []
-        real = store.get
-        store.get = lambda key: fetched.append(key) or real(key)
-        run = mock.Mock(environment="staging", store=store)
-        with mock.patch.object(cli, "COMPARE_LIMIT", 10), \
-                mock.patch.object(cli, "serves", lambda item: asked.append(item) or True):
-            cli.check_content(run, ["en/sitemap.xml", "note.txt"])
-        self.assertEqual(fetched, ["note.txt"])
-        self.assertEqual(sorted(size for _, size in asked if isinstance(size, int)), [100])
-
+    def test_the_check_compares_with_what_was_written_and_reads_no_storage(self):
+        asked = []
+        run = mock.Mock(environment="staging")
+        with mock.patch.object(cli, "serves", lambda item: asked.append(item) or True):
+            cli.check_content(run, {"en/sitemap.xml": b"<x/>", "imaging/index.html": b"page"})
+        self.assertEqual(sorted(asked), [("https://reference-qa.aspose.org/en/sitemap.xml", b"<x/>"),
+                                         ("https://reference-qa.aspose.org/imaging/", b"page")])
+        self.assertEqual(run.store.mock_calls, [])
 
     def test_a_stale_address_is_purged_again(self):
-        store, _ = store_with({"sitemap.xml": "new", "note.txt": "small"})
-        run = mock.Mock(environment="staging", store=store)
+        run = mock.Mock(environment="staging")
         answers = {"sitemap.xml": [False, True], "note.txt": [True]}
         with mock.patch.object(cli, "serves", lambda item: answers[item[0].rsplit("/", 1)[1]].pop(0)), \
                 mock.patch.object(cli, "cache_state", return_value="HIT"), mock.patch.object(cli.time, "sleep"), \
                 mock.patch.object(purge, "purge") as purged:
-            cli.check_content(run, ["sitemap.xml", "note.txt"])
+            cli.check_content(run, {"sitemap.xml": b"new", "note.txt": b"small"})
         purged.assert_called_once_with([("https://reference-qa.aspose.org/sitemap.xml", True)])
 
 
@@ -500,8 +528,8 @@ class EndToEnd(Temp):
         self.publish_job(True, "real", self.NEW_HOME)
         after = self.objects()
         for key in ("index.html", "en/sitemap.xml", "llms.txt", "llms-full.txt", "imaging/llms.txt"):
-            self.assertIn(b"imaging/go/", after[key], key)
-            self.assertIn(b"imaging/net/", after[key], key)
+            self.assertIn(b"imaging/go/", plain(after[key]), key)
+            self.assertIn(b"imaging/net/", plain(after[key]), key)
         self.assertEqual(after["media/logo.png"], b"logo")
         self.assertIn(b"sidebar", after["imaging/index.html"])     # from the shard's build, not the home build
         self.step("verify", state="check", shard="")
@@ -531,7 +559,7 @@ class EndToEnd(Temp):
             self.assertEqual(after["imaging/index.html"], b"family")     # rebuilt: imaging lost a platform
             for key in ("index.html", "en/sitemap.xml", "llms.txt", "llms-full.txt", "imaging/llms.txt"):
                 self.assertNotIn(b"imaging/go/", after[key], key)
-                self.assertIn(b"imaging/net/", after[key], key)
+                self.assertIn(b"imaging/net/", plain(after[key]), key)
             self.assertEqual(sorted(ledger.Ledger(self.store).state()["shards"]), ["imaging/net"])
 
     def test_a_full_run_records_each_shard_then_composes_from_the_ledger(self):
@@ -553,7 +581,7 @@ class EndToEnd(Temp):
             state = ledger.Ledger(self.store).state()
             self.assertEqual(sorted(state["shards"]), ["imaging/go", "imaging/net"])
             self.assertNotEqual(state["shards"]["imaging/net"]["commit"], "bootstrap")
-            self.assertIn(b"imaging/go/", self.objects()["en/sitemap.xml"])
+            self.assertIn(b"imaging/go/", plain(self.objects()["en/sitemap.xml"]))
             self.assertEqual(self.objects()["imaging/index.html"], b"f")     # the shard jobs' page stays
             self.step("verify", state="check", shard="")
 
@@ -610,6 +638,18 @@ class EndToEnd(Temp):
             with mock.patch.object(cli, "check_content", side_effect=Stop("stale")):
                 self.publish_job(True, "real", self.NEW_HOME, code=1)
             self.assertEqual({k: self.objects()[k] for k in before}, before)
+
+    def test_the_restore_drill_changes_nothing_and_stays_off_production(self):
+        from unittest import mock
+        with mock.patch.object(cli, "check_urls"), mock.patch.object(cli, "check_content"), \
+                mock.patch.object(purge, "purge"):
+            self.step("bootstrap", publish=True, state="boot", shard="")
+        private = lambda Bucket, Key: {"Grants": []} if Key.startswith("_deploy-state/") else self.client.__class__ \
+            .get_object_acl(self.client, Bucket, Key)
+        self.client.get_object_acl = private
+        before = self.objects()
+        self.step("drill", state="drill", shard="", code=0 if self.ENVIRONMENT == "staging" else 1)
+        self.assertEqual(self.objects(), before)
 
     def test_a_cancel_during_upload_restores_the_old_files(self):
         from unittest import mock

@@ -42,7 +42,6 @@ LLMS = Path("llms-output") / "reference.aspose.org"
 SITEMAPS = Path("public-sitemap")
 ADDED = Path("added-sections.json")
 BUDGET = 33000
-COMPARE_LIMIT = 5 * 1024 * 1024
 URL_WORKERS = 64
 # Sitemap addresses asked for after a publish. The sitemaps themselves are checked against storage before it.
 SITEMAP_SAMPLE = 500
@@ -371,18 +370,13 @@ def status(url: str) -> int | str:
 
 
 def serves(item: tuple[str, bytes]) -> bool:
-    """Does the CDN hand out this content? Large files are given as their stored size and compared by that only."""
-    url, stored = item
-    big = isinstance(stored, int)
-    request = urllib.request.Request(url, method="HEAD" if big else "GET",
-                                     headers={"User-Agent": "aspose-shard-check"})
+    """Does the CDN hand out this content? Asked compressed, as browsers ask."""
+    url, content = item
+    request = urllib.request.Request(url, headers={"User-Agent": "aspose-shard-check", "Accept-Encoding": "gzip"})
     try:
         with urllib.request.urlopen(request, timeout=120) as response:
-            if not big:
-                return plain(response.read()) == plain(stored)
-            length = response.headers.get("Content-Length")
-            return length is None or int(length) == stored
-    except (OSError, http.client.HTTPException):
+            return plain(response.read()) == plain(content)
+    except (OSError, EOFError, http.client.HTTPException):
         return False
 
 
@@ -414,16 +408,12 @@ def check_urls(urls: list[str]) -> None:
     retry(urls, lambda url: status(url) == 200, "do not answer 200", URL_WORKERS)
 
 
-def check_content(run: Run, keys: list[str]) -> None:
+def check_content(run: Run, contents: dict[str, bytes]) -> None:
+    """Does the CDN serve what was written? Compared with the content this run holds, so storage is not read."""
     host = HOSTS[run.environment]
-
-    def expected(key):
-        size = run.store.head(key)["Length"]
-        url = host + "/" + (key[: -len("index.html")] if key.endswith("index.html") else key)
-        return url, size if size > COMPARE_LIMIT else run.store.get(key)
-
-    items = parallel(expected, keys)
-    key_of = {url: key for (url, _), key in zip(items, keys)}
+    items = [(host + "/" + (key[: -len("index.html")] if key.endswith("index.html") else key), data)
+             for key, data in contents.items()]
+    key_of = {url: key for (url, _), key in zip(items, contents)}
 
     def purge_again(stale):
         for url, _ in stale:
@@ -508,8 +498,19 @@ def check_sitemaps(run: Run, files: dict[str, str], releases: dict, exists, link
 def settled(key: str, content: bytes, etag: str | None, published_files: dict) -> bool:
     """Does the storage checksum alone show that the object holds this content? Either the stored bytes are the content
     itself, or the object is still what the last publish wrote and that publish had the same content."""
-    return etag == hashlib.md5(content).hexdigest() or published_files.get(key) == {
-        "plain": hashlib.sha256(content).hexdigest(), "etag": etag}
+    return etag in (hashlib.md5(content).hexdigest(), hashlib.md5(upload.gzipped(content)).hexdigest()) \
+        or published_files.get(key) == {"plain": hashlib.sha256(content).hexdigest(), "etag": etag}
+
+
+def same_as_live(key: str, content: bytes, etag: str | None, published_files: dict) -> bool | None:
+    """Would publishing leave the object as it is? None: only its bytes can say."""
+    if upload.is_sitemap(key):      # never downloaded: it is left alone only if stored compressed with this content
+        return etag == hashlib.md5(upload.gzipped(content)).hexdigest()
+    if settled(key, content, etag, published_files):
+        return True
+    if etag is None or published_files.get(key, {}).get("etag") == etag:     # new, or published with other content
+        return False
+    return None
 
 
 def publish(run: Run) -> None:
@@ -571,16 +572,19 @@ def publish(run: Run) -> None:
     run.timer.mark("sitemap check")
     files = {key: text.encode("utf-8") for key, text in composed.items()}
     files |= {key: (public / key).read_bytes() for key in write_home}
-    # No download where the listing settles it: the stored bytes are the content itself, or the file is still what the
-    # last publish wrote and that publish had the same content.
+    # Recorded checksums say what differs. A file is downloaded only if they cannot, or to show a dry run's diff.
     known, digest = run.ledger.published(), {k: hashlib.sha256(v).hexdigest() for k, v in files.items()}
-    unsure = [key for key in files if not settled(key, files[key], listing.get(key), known)]
-    live = dict(zip(unsure, parallel(run.store.get, unsure)))
-    run.timer.mark(f"downloading {len(unsure)} of {len(files)} files to compare")
-    differing = {key: files[key] for key in unsure if live[key] is None or plain(live[key]) != plain(files[key])}
+    verdicts = dict(zip(files, parallel(lambda k: same_as_live(k, files[k], listing.get(k), known), list(files))))
+    unsure = [key for key, same in verdicts.items() if same is None]
+    wanted = [] if run.publish else [k for k, same in verdicts.items()
+                                     if same is False and k in listing and not upload.is_sitemap(k)]
+    live = dict(zip(unsure + wanted, parallel(run.store.get, unsure + wanted)))
+    run.timer.mark(f"downloading {len(live)} of {len(files)} files to compare")
+    differing = {key: files[key] for key, same in verdicts.items()
+                 if same is False or (same is None and (live[key] is None or plain(live[key]) != plain(files[key])))}
     for key, data in differing.items():
         run.candidate(key, plain(data))
-        if live[key] is not None and not key.endswith("sitemap.xml"):
+        if live.get(key) is not None and not upload.is_sitemap(key):
             diff = difflib.unified_diff(plain(live[key]).decode("utf-8", "replace").splitlines(),
                                         plain(data).decode("utf-8", "replace").splitlines(),
                                         "live", "new", lineterm="", n=1)
@@ -607,12 +611,12 @@ def publish(run: Run) -> None:
         return
     folder = run.state / f"snapshot-{state['number']}"
     run.store.allow(differing)
-    written = snapshot.publish(run.store, differing, listing, base_tags, folder, upload.matchers(CONFIG), live)
+    written = snapshot.publish(run.store, differing, base_tags, folder, upload.matchers(CONFIG))
     run.timer.mark(f"snapshot and upload of {len(written)} files")
     try:
         purge.purge(purge.targets(run.environment, list(written)))
         run.timer.mark("purge")
-        check_content(run, list(written))
+        check_content(run, {key: files[key] for key in written})
         run.timer.mark("content check")
         links = {p for html in new_home.values() for p in published.links(html, run.environment)}
         entries = [u for key, text in composed.items() if key.endswith("/sitemap.xml")
@@ -724,6 +728,41 @@ def deep_verify(run: Run, site: dict, records: dict) -> None:
     say(f"Deep verify: all {len(named)} recorded files are in storage.")
 
 
+def drill(run: Run) -> None:
+    """Staging only: keep a copy of every global file, put each back, and see that nothing about it changed."""
+    if run.environment != "staging":
+        raise Stop("the restore drill runs on staging only")
+    state = run.base()
+    site, records, commits = run.ledger.records(state)
+    keys = sorted({*compose.compose(site, records, run.environment, commits), page_key("en", "")})
+
+    def look(key):
+        meta = run.store.head(key)
+        if meta is None:
+            return None
+        if "-" in meta["ETag"]:     # uploaded in parts: a copy has another kind of checksum
+            meta = dict(meta, ETag="")
+        return meta, run.store.public_read(key)
+
+    before = dict(zip(keys, parallel(look, keys)))
+    run.store.allow(keys)
+    folder = run.state / "drill"
+    kept = snapshot.save(run.store, keys, folder)
+    run.timer.mark("keeping copies")
+    restored = snapshot.restore(run.store, folder)
+    run.timer.mark("restore")
+    after = dict(zip(keys, parallel(look, keys)))
+    for key in keys:
+        if before[key] and "" == before[key][0]["ETag"]:
+            after[key] = (dict(after[key][0], ETag=""), after[key][1])
+    changed = [k for k in keys if before[k] != after[k]]
+    public = [k for k, entry in kept.items() if entry and run.store.public_read(entry["copy"])]
+    if changed or public:
+        raise Stop(f"restore drill failed. Changed: {changed[:20]}. Copies readable by everyone: {public[:20]}")
+    say(f"Restore drill passed: {len(restored)} files kept and put back with the same content, headers and access; "
+        "the copies are private.")
+
+
 def invalidate(run: Run) -> None:
     """A full run writes pages without the inventories knowing: void them all."""
     inventory.invalidate(run.store, os.environ.get("GITHUB_RUN_ID", "manual"))
@@ -748,7 +787,7 @@ def audit_step(run: Run) -> None:
 STEPS = {"resolve": resolve, "prune": prune, "shard-prepare": shard_prepare, "shard-upload": shard_upload,
          "shard-verify": shard_verify,
          "release": release, "plan": plan, "segments": segments, "publish": publish, "bootstrap": bootstrap,
-         "verify": verify, "audit": audit_step, "invalidate": invalidate}
+         "verify": verify, "drill": drill, "audit": audit_step, "invalidate": invalidate}
 
 
 def cancelled(signum, frame):

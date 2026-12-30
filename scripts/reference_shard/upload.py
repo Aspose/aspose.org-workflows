@@ -32,13 +32,23 @@ def matchers(config: Path) -> list[tuple[re.Pattern, str, bool]]:
     return [(re.compile(m["pattern"]), m.get("cacheControl", ""), bool(m.get("gzip"))) for m in listed]
 
 
+def gzipped(data: bytes) -> bytes:
+    return gzip.compress(data, mtime=0)     # no time stamp: the same content gives the same bytes
+
+
+def is_sitemap(key: str) -> bool:
+    """Sitemaps are stored compressed whatever the site's matchers say: about 500 MB plain, 27 times less packed."""
+    return posixpath.basename(key) == "sitemap.xml"
+
+
 def stored(key: str, data: bytes, rules) -> tuple[bytes, dict]:
     """(bytes to store, headers) for a built file."""
     content_type = TYPES.get(posixpath.splitext(key)[1].lower())
     if content_type is None:
         raise Stop(f"no content type is known for {key}")
     cache, compress = next(((c, z) for pattern, c, z in rules if pattern.search(key)), ("", False))
-    raw = gzip.compress(data, mtime=0) if compress else data
+    compress = compress or is_sitemap(key)
+    raw = gzipped(data) if compress else data
     meta = {"ContentType": content_type, "Metadata": {"md5chksum": hashlib.md5(raw).hexdigest()}}
     if cache:
         meta["CacheControl"] = cache

@@ -58,6 +58,7 @@ gh workflow run $W -f environment=staging -f rollback_to=<version> -f publish=tr
 
 - A full run records a release per shard and ends by composing the global files from the ledger. If a shard shows "Release not recorded", that shard keeps its previous entry.
 - Rollback restores what is listed, not the content of shard pages.
+- Sitemaps are stored gzipped; a plain one (a full run writes them so) is rewritten by the publish that follows. Before a global file is replaced it is copied inside the bucket to `_deploy-state/copies/` (private, one copy per distinct version, never deleted); a publish whose checks fail copies the old files back. `ledger=drill` (staging only) exercises this on real storage.
 - The shard is uploaded by `scripts/reference_shard/upload.py`. What storage holds of each shard is kept in `_deploy-state/stored/`, so only changed files are sent and the bucket is not listed. Without that record (first release, an interrupted run, or after a full run) the shard's folders are listed once. Headers come from `[[deployment.matchers]]` in the site config. `-f uploader=all` sends every file; `-f uploader=hugo` uses `hugo deploy` instead.
 - A key that is not on a run's write list is refused before it reaches storage.
 - Every step prints where its time went (`Time:` in the run summary).

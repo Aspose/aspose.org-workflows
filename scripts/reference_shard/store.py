@@ -109,14 +109,27 @@ class S3Store:
         return any(g.get("Grantee", {}).get("URI", "").endswith("/AllUsers") and g.get("Permission") == "READ"
                    for g in grants)
 
-    def put_raw(self, key: str, data: bytes, meta: dict, public: bool) -> None:
+    def _check(self, key: str) -> None:
         if self.allowed is not None and key not in self.allowed and not key.startswith("_deploy-state/"):
             raise Stop(f"{key} is not on this run's write list; nothing was written to it")
+
+    def _headers(self, meta: dict, public: bool) -> dict:
         arguments = {name: meta[name] for name in KEPT if meta.get(name)}
         arguments["Metadata"] = meta.get("Metadata", {})
         if public:
             arguments["ACL"] = "public-read"
-        self._call("put_object", Key=key, Body=data, **arguments)
+        return arguments
+
+    def put_raw(self, key: str, data: bytes, meta: dict, public: bool) -> None:
+        self._check(key)
+        self._call("put_object", Key=key, Body=data, **self._headers(meta, public))
+
+    def copy(self, source: str, key: str, meta: dict | None = None, public: bool = False) -> None:
+        """Copy inside the bucket: no bytes travel. With meta, the copy gets those headers; without, the source's.
+        Access is never copied: the copy is private unless public."""
+        self._check(key)
+        arguments = {} if meta is None else dict(self._headers(meta, public), MetadataDirective="REPLACE")
+        self._call("copy_object", Key=key, CopySource={"Bucket": self.bucket, "Key": source}, **arguments)
 
 
 def text_of(store, key: str) -> str | None:
