@@ -44,14 +44,14 @@ gh workflow run $W -f environment=staging -f ledger=bootstrap -f publish=true   
 gh workflow run $W -f environment=staging -f shard=imaging/go                        # dry run: writes nothing
 gh workflow run $W -f environment=staging -f shard=imaging/go -f publish=true        # publish
 gh workflow run $W -f environment=staging -f ledger=verify                           # do ledger and live agree?
-gh workflow run $W -f environment=staging -f ledger=deep-verify                      # also: does every recorded file exist?
+gh workflow run $W -f environment=staging -f ledger=deep-verify                      # also: every recorded file exists, every home link answers
 gh workflow run $W -f environment=staging -f rollback_to=<version> -f publish=true   # publish an earlier ledger version
 ```
 
 | Situation | What to do |
 |---|---|
-| The `release` job failed | Fix and dispatch again. No listing changed |
-| The `publish` job failed or was cancelled | "Re-run failed jobs". It builds from the ledger, so repeating it is safe |
+| The one-shard job failed before "Compose, check, commit the ledger" | Fix and dispatch again. No listing changed |
+| It failed or was cancelled in that step | Dispatch again, or "Re-run failed jobs". The global files are composed from the ledger, so repeating it is safe |
 | A published result is wrong | `rollback_to` an earlier version; dry run first. Every run's summary names its ledger version |
 | `verify` reports a difference | Something else wrote the files (usually a full run) |
 | Something outside these scripts wrote to the bucket (hosted workflow, by hand) | `ledger=deep-verify`; resend the shards concerned with `-f uploader=all` |

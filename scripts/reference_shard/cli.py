@@ -43,8 +43,9 @@ SITEMAPS = Path("public-sitemap")
 ADDED = Path("added-sections.json")
 BUDGET = 33000
 URL_WORKERS = 64
-# Sitemap addresses asked for after a publish. The sitemaps themselves are checked against storage before it.
-SITEMAP_SAMPLE = 500
+# Sitemap addresses asked for: of the changed shards after a publish, of the whole site in a deep verify. The sitemaps
+# themselves are checked against storage before every publish.
+PUBLISH_SAMPLE, SITEMAP_SAMPLE = 100, 500
 
 
 def say(text: str) -> None:
@@ -408,6 +409,27 @@ def check_urls(urls: list[str]) -> None:
     retry(urls, lambda url: status(url) == 200, "do not answer 200", URL_WORKERS)
 
 
+def sitemap_addresses(composed: dict[str, str]) -> list[str]:
+    return [u for key, text in composed.items() if key.endswith("/sitemap.xml")
+            for u in re.findall(r"<loc>([^<]+)</loc>", text)]
+
+
+def publish_addresses(environment: str, composed: dict[str, str], new_home: dict[str, str],
+                      old_home: dict[str, str], changed: set[str], langs: list[str]) -> list[str]:
+    """What this publish could have broken: home links that are new or lead into a changed shard or its family, and
+    a sample of the changed shards' sitemap entries. Every other home link was asked for when it was published."""
+    host = HOSTS[environment]
+    shards = tuple(f"/{prefix(l)}{s}/" for l in langs for s in changed)
+    families = {f"/{prefix(l)}{s.split('/')[0]}/" for l in langs for s in changed}
+    wanted = set()
+    for lang, html in new_home.items():
+        before = published.links(old_home.get(lang) or "", environment)
+        wanted |= {p for p in published.links(html, environment)
+                   if p not in before or p in families or (shards and p.startswith(shards))}
+    entries = [u for u in sitemap_addresses(composed) if shards and u.startswith(tuple(host + s for s in shards))]
+    return sorted({host + p for p in wanted} | set(random.sample(entries, min(PUBLISH_SAMPLE, len(entries)))))
+
+
 def check_content(run: Run, contents: dict[str, bytes]) -> None:
     """Does the CDN serve what was written? Compared with the content this run holds, so storage is not read."""
     host = HOSTS[run.environment]
@@ -618,18 +640,15 @@ def publish(run: Run) -> None:
         run.timer.mark("purge")
         check_content(run, {key: files[key] for key in written})
         run.timer.mark("content check")
-        links = {p for html in new_home.values() for p in published.links(html, run.environment)}
-        entries = [u for key, text in composed.items() if key.endswith("/sitemap.xml")
-                   for u in re.findall(r"<loc>([^<]+)</loc>", text)]
-        check_urls(sorted({HOSTS[run.environment] + p for p in links}
-                          | set(random.sample(entries, min(SITEMAP_SAMPLE, len(entries))))))
+        addresses = publish_addresses(run.environment, composed, new_home, old_home, changed, langs)
+        check_urls(addresses)
     except BaseException:
         snapshot.restore(run.store, folder)
         purge.purge(purge.targets(run.environment, list(written)))
         raise
     run.timer.mark("link check")
     note(listing | written)
-    say(f"Published {len(written)} files; content checked through the CDN and every home link answers 200.")
+    say(f"Published {len(written)} files; content checked through the CDN; {len(addresses)} addresses answer 200.")
 
 
 # --- bootstrap, verify, audit ------------------------------------------------------------------------------------
@@ -711,11 +730,12 @@ def verify(run: Run) -> None:
                    + "\n".join(drift[:40]))
     say(f"Ledger version {state['number']} agrees with the live files ({len(records)} shards).")
     if run.args.deep:
-        deep_verify(run, site, records)
+        deep_verify(run, site, records, composed)
 
 
-def deep_verify(run: Run, site: dict, records: dict) -> None:
-    """Every page the ledger or an inventory names is in storage. Lists the whole bucket."""
+def deep_verify(run: Run, site: dict, records: dict, composed: dict[str, str]) -> None:
+    """Every page the ledger or an inventory names is in storage (lists the whole bucket), and every link of every
+    home page answers through the CDN, with a sample of the sitemaps."""
     listing = run.store.listing()
     run.timer.mark(f"listing {len(listing)} objects")
     named = recorded(site, records)
@@ -726,6 +746,12 @@ def deep_verify(run: Run, site: dict, records: dict) -> None:
     if absent:
         raise Stop(f"{len(absent)} recorded files are not in storage (a full run repairs them): {absent[:30]}")
     say(f"Deep verify: all {len(named)} recorded files are in storage.")
+    pages = parallel(lambda lang: text_of(run.store, page_key(lang, "")) or "", run.languages())
+    host, entries = HOSTS[run.environment], sitemap_addresses(composed)
+    addresses = sorted({host + p for html in pages for p in published.links(html, run.environment)}
+                       | set(random.sample(entries, min(SITEMAP_SAMPLE, len(entries)))))
+    check_urls(addresses)
+    say(f"Deep verify: all {len(addresses)} home links and sampled sitemap addresses answer 200.")
 
 
 def drill(run: Run) -> None:
