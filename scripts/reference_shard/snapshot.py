@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-import posixpath
 from pathlib import Path
 
+from . import upload
 from .common import Stop
 from .store import parallel, plain, stored_form
 
@@ -46,20 +46,8 @@ def restore(store, folder: Path) -> list[str]:
     return restored
 
 
-def template_for(store, key: str, listing: dict[str, str]) -> tuple[dict, bool]:
-    """Headers and access rights for a new object: those of an existing one of the same kind."""
-    extension = posixpath.splitext(key)[1]
-    preferred = {".html": "index.html", ".txt": "llms.txt", ".xml": "sitemap.xml", ".md": "ai-agents.md",
-                 ".json": "llms-manifest.json"}.get(extension)
-    other = preferred if preferred in listing else next(
-        (k for k in sorted(listing) if k.endswith(extension) and extension), None)
-    if other is None:
-        raise Stop(f"no existing object to copy headers from for {key}")
-    return store.head(other), store.public_read(other)
-
-
 def publish(store, files: dict[str, bytes], listing: dict[str, str], base: dict[str, str | None],
-            folder: Path, live: dict[str, bytes] | None = None) -> dict[str, str]:
+            folder: Path, rules, live: dict[str, bytes] | None = None) -> dict[str, str]:
     """Replace global files ({key: new content}). base holds the ETag each file had when the candidate was built.
     Every file must still have it before the first write; a failed write puts everything back.
 
@@ -79,8 +67,10 @@ def publish(store, files: dict[str, bytes], listing: dict[str, str], base: dict[
 
     def one(key):
         meta = store.head(key)
-        template, public = (meta, store.public_read(key)) if meta else template_for(store, key, listing)
-        raw, headers = stored_form(changed[key], template)
+        if meta:
+            (raw, headers), public = stored_form(changed[key], meta), store.public_read(key)
+        else:       # a new object: the site's header rules, and the access rule of the home page
+            (raw, headers), public = upload.stored(key, changed[key], rules), store.public_read("index.html")
         store.put_raw(key, raw, headers, public)
         written[key] = hashlib.md5(raw).hexdigest()
         stored = store.head(key)

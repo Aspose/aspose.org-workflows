@@ -67,11 +67,11 @@ def expected_keys(content_root: Path, lang: str) -> set[str]:
 
 
 def verify(lang: str, environment: str, merged: str, content_root: Path, shard: str, exists, report: dict,
-           home_platforms: set[str]) -> dict:
+           home_platforms: set[str], expected: set[str] | None = None) -> dict:
     """Completeness and format checks on one merged sitemap. Raises with every failure."""
     _, entries, _ = parse(merged, f"merged {lang}/sitemap.xml")
     keys = {key_of(loc) for loc in entries}
-    expected = expected_keys(content_root, lang)
+    expected = expected_keys(content_root, lang) if expected is None else expected
     problems = []
     missing = sorted(k for k in expected - keys if exists(k))
     if missing:

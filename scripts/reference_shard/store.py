@@ -35,6 +35,11 @@ class S3Store:
                               request_checksum_calculation="when_required",
                               response_checksum_validation="when_required"))
         self.client, self.bucket = client, BUCKETS[environment]
+        self.allowed = None     # keys that may be written besides _deploy-state/; None: no restriction
+
+    def allow(self, keys) -> None:
+        """The write list from here on. Anything else is refused before it reaches storage."""
+        self.allowed = set(keys)
 
     def _call(self, name: str, missing_ok: bool = False, then=None, **arguments):
         for attempt in range(1, 6):
@@ -105,6 +110,8 @@ class S3Store:
                    for g in grants)
 
     def put_raw(self, key: str, data: bytes, meta: dict, public: bool) -> None:
+        if self.allowed is not None and key not in self.allowed and not key.startswith("_deploy-state/"):
+            raise Stop(f"{key} is not on this run's write list; nothing was written to it")
         arguments = {name: meta[name] for name in KEPT if meta.get(name)}
         arguments["Metadata"] = meta.get("Metadata", {})
         if public:

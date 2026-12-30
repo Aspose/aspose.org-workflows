@@ -44,6 +44,7 @@ gh workflow run $W -f environment=staging -f ledger=bootstrap -f publish=true   
 gh workflow run $W -f environment=staging -f shard=imaging/go                        # dry run: writes nothing
 gh workflow run $W -f environment=staging -f shard=imaging/go -f publish=true        # publish
 gh workflow run $W -f environment=staging -f ledger=verify                           # do ledger and live agree?
+gh workflow run $W -f environment=staging -f ledger=deep-verify                      # also: does every recorded file exist?
 gh workflow run $W -f environment=staging -f rollback_to=<version> -f publish=true   # publish an earlier ledger version
 ```
 
@@ -53,10 +54,12 @@ gh workflow run $W -f environment=staging -f rollback_to=<version> -f publish=tr
 | The `publish` job failed or was cancelled | "Re-run failed jobs". It builds from the ledger, so repeating it is safe |
 | A published result is wrong | `rollback_to` an earlier version; dry run first. Every run's summary names its ledger version |
 | `verify` reports a difference | Something else wrote the files (usually a full run) |
+| Something outside these scripts wrote to the bucket (hosted workflow, by hand) | `ledger=deep-verify`; resend the shards concerned with `-f uploader=all` |
 
 - A full run records a release per shard and ends by composing the global files from the ledger. If a shard shows "Release not recorded", that shard keeps its previous entry.
 - Rollback restores what is listed, not the content of shard pages.
-- The shard is uploaded by `scripts/reference_shard/upload.py`, which lists only that shard's folders. Headers come from `[[deployment.matchers]]` in the site config. `-f uploader=hugo` uses `hugo deploy` instead.
+- The shard is uploaded by `scripts/reference_shard/upload.py`. What storage holds of each shard is kept in `_deploy-state/stored/`, so only changed files are sent and the bucket is not listed. Without that record (first release, an interrupted run, or after a full run) the shard's folders are listed once. Headers come from `[[deployment.matchers]]` in the site config. `-f uploader=all` sends every file; `-f uploader=hugo` uses `hugo deploy` instead.
+- A key that is not on a run's write list is refused before it reaches storage.
 - Every step prints where its time went (`Time:` in the run summary).
 - After a dry run, read `~/reference-shard-state/<environment>/<run id>/candidates/` on the runner: every new file, with diffs.
 
