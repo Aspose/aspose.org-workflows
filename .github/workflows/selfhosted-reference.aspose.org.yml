@@ -855,13 +855,11 @@ jobs:
   # --- one-shard run ----------------------------------------------------------------------------------------------
   # A failure or a cancel in one job skips the writes of the next.
 
-  release:
-    name: "one shard / build, upload and record ${{ github.event.inputs.shard }}"
-    if: contains(fromJSON('["staging", "production"]'), github.event.inputs.environment) && github.event.inputs.shard != '' && github.event.inputs.rollback_to == '' && github.event.inputs.ledger == 'none'
+  one-shard:
+    name: "one shard / ${{ github.event.inputs.shard || 'rollback' }}"
+    if: contains(fromJSON('["staging", "production"]'), github.event.inputs.environment) && github.event.inputs.ledger == 'none' && (github.event.inputs.shard != '' || github.event.inputs.rollback_to != '')
     runs-on: [self-hosted, Linux, gha-selfhosted-test]
     timeout-minutes: 120
-    outputs:
-      sha: ${{ steps.site.outputs.sha }}
     env:
       ENVIRONMENT: ${{ github.event.inputs.environment }}
       SHARD: ${{ github.event.inputs.shard }}
@@ -882,34 +880,6 @@ jobs:
           sparse-checkout: |
             .github/actions/site-checkout
             scripts/reference_shard
-
-      - name: Split the shard name
-        id: names
-        shell: bash
-        run: |
-          [[ "$SHARD" =~ ^[a-z0-9-]+/[a-z0-9-]+$ ]] || { echo "::error::shard must look like family/platform"; exit 1; }
-          echo "family=${SHARD%/*}" >> "$GITHUB_OUTPUT"
-          echo "shard=$SHARD" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout site repo (sparse)
-        id: site
-        uses: ./_wf/.github/actions/site-checkout
-        with:
-          token: ${{ secrets.REPO_TOKEN }}
-          ref: ${{ github.event.inputs.content_sha }}
-          cone: "false"
-          sparse-checkout: |
-            configs
-            layouts
-            themes/docs
-            assets
-            static
-            data
-            i18n
-            content/reference.aspose.org/*/*/_index.md
-            content/reference.aspose.org/*/*/*/_index.md
-            content/reference.aspose.org/*/${{ steps.names.outputs.family }}/_index*.md
-            content/reference.aspose.org/*/${{ steps.names.outputs.shard }}
 
       - name: Setup Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
@@ -934,19 +904,52 @@ jobs:
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/bin/hugo" version
 
+      - name: Split the shard name
+        if: github.event.inputs.rollback_to == ''
+        id: names
+        shell: bash
+        run: |
+          [[ "$SHARD" =~ ^[a-z0-9-]+/[a-z0-9-]+$ ]] || { echo "::error::shard must look like family/platform"; exit 1; }
+          echo "family=${SHARD%/*}" >> "$GITHUB_OUTPUT"
+          echo "shard=$SHARD" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout site repo (sparse)
+        if: github.event.inputs.rollback_to == ''
+        id: site
+        uses: ./_wf/.github/actions/site-checkout
+        with:
+          token: ${{ secrets.REPO_TOKEN }}
+          ref: ${{ github.event.inputs.content_sha }}
+          cone: "false"
+          sparse-checkout: |
+            configs
+            layouts
+            themes/docs
+            assets
+            static
+            data
+            i18n
+            content/reference.aspose.org/*/*/_index.md
+            content/reference.aspose.org/*/*/*/_index.md
+            content/reference.aspose.org/*/${{ steps.names.outputs.family }}/_index*.md
+            content/reference.aspose.org/*/${{ steps.names.outputs.shard }}
+
       - name: Check the shard name, the ledger and storage
+        if: github.event.inputs.rollback_to == ''
         shell: bash
         run: |
           python -I _wf/scripts/reference_shard/cli.py resolve --environment "$ENVIRONMENT" \
             --state "$HOME/reference-shard-state/$ENVIRONMENT/$GITHUB_RUN_ID" $([ "$PUBLISH" = true ] && echo --publish)
 
       - name: Leave unpublished platforms out of the pages
+        if: github.event.inputs.rollback_to == ''
         shell: bash
         run: |
           python -I _wf/scripts/reference_shard/cli.py prune --environment "$ENVIRONMENT" \
             --state "$HOME/reference-shard-state/$ENVIRONMENT/$GITHUB_RUN_ID" $([ "$PUBLISH" = true ] && echo --publish)
 
       - name: Synthesize shard segment config
+        if: github.event.inputs.rollback_to == ''
         shell: bash
         # The family page is left to the publish job: nothing that lists the shard is public before it is checked.
         run: |
@@ -958,6 +961,7 @@ jobs:
             || { echo "::error::segments.target missing after synthesis"; exit 1; }
 
       - name: Build the shard (all locales, bounded retry)
+        if: github.event.inputs.rollback_to == ''
         env:
           HUGO_ENABLEGITINFO: "false"
         shell: bash
@@ -977,6 +981,7 @@ jobs:
           exit 1
 
       - name: Isolation guard (Hugo fails open on segment mistakes -- never deploy a leak)
+        if: github.event.inputs.rollback_to == ''
         shell: bash
         run: |
           set -euo pipefail
@@ -989,6 +994,7 @@ jobs:
           fi
 
       - name: Build the sitemap entries of this shard
+        if: github.event.inputs.rollback_to == ''
         env:
           HUGO_PARAMS_SEARCH_ENABLE: "false"
         shell: bash
@@ -998,6 +1004,7 @@ jobs:
                --minify --environment "$ENVIRONMENT" -d public-sitemap
 
       - name: Checkout English reference content for the LLM files (separate tree)
+        if: github.event.inputs.rollback_to == ''
         uses: ./_wf/.github/actions/site-checkout
         with:
           token: ${{ secrets.REPO_TOKEN }}
@@ -1015,6 +1022,7 @@ jobs:
             content/reference.aspose.org/en/${{ steps.names.outputs.shard }}
 
       - name: Generate LLM files
+        if: github.event.inputs.rollback_to == ''
         shell: bash
         run: |
           set -euo pipefail
@@ -1032,6 +1040,7 @@ jobs:
             --clean-output
 
       - name: Add the Markdown copies and apply the write list
+        if: github.event.inputs.rollback_to == ''
         env:
           UPLOADER: ${{ github.event.inputs.uploader }}
         shell: bash
@@ -1040,7 +1049,7 @@ jobs:
             --state "$HOME/reference-shard-state/$ENVIRONMENT/$GITHUB_RUN_ID" $([ "$PUBLISH" = true ] && echo --publish)
 
       - name: Upload the shard
-        if: github.event.inputs.publish == 'true'
+        if: github.event.inputs.publish == 'true' && github.event.inputs.rollback_to == ''
         env:
           UPLOADER: ${{ github.event.inputs.uploader }}
         shell: bash
@@ -1062,12 +1071,14 @@ jobs:
           done
 
       - name: Check the shard is live
+        if: github.event.inputs.rollback_to == ''
         shell: bash
         run: |
           python -I _wf/scripts/reference_shard/cli.py shard-verify --environment "$ENVIRONMENT" \
             --state "$HOME/reference-shard-state/$ENVIRONMENT/$GITHUB_RUN_ID" $([ "$PUBLISH" = true ] && echo --publish)
 
       - name: Record the release
+        if: github.event.inputs.rollback_to == ''
         env:
           CONTENT_SHA: ${{ steps.site.outputs.sha }}
         shell: bash
@@ -1076,44 +1087,20 @@ jobs:
             --state "$HOME/reference-shard-state/$ENVIRONMENT/$GITHUB_RUN_ID" $([ "$PUBLISH" = true ] && echo --publish)
 
       - name: Check nothing outside the write list changed
-        if: failure()
+        if: failure() && github.event.inputs.rollback_to == ''
         shell: bash
         run: |
           python -I _wf/scripts/reference_shard/cli.py audit --environment "$ENVIRONMENT" \
             --state "$HOME/reference-shard-state/$ENVIRONMENT/$GITHUB_RUN_ID" $([ "$PUBLISH" = true ] && echo --publish)
 
-  publish:
-    name: "one shard / compose and publish the global files"
-    needs: release
-    if: always() && contains(fromJSON('["staging", "production"]'), github.event.inputs.environment) && github.event.inputs.ledger == 'none' && (needs.release.result == 'success' || (needs.release.result == 'skipped' && github.event.inputs.rollback_to != ''))
-    runs-on: [self-hosted, Linux, gha-selfhosted-test]
-    timeout-minutes: 120
-    env:
-      ENVIRONMENT: ${{ github.event.inputs.environment }}
-      SHARD: ${{ github.event.inputs.shard }}
-      PUBLISH: ${{ github.event.inputs.publish }}
-      ROLLBACK_TO: ${{ github.event.inputs.rollback_to }}
-      BASE_URL: ${{ github.event.inputs.environment == 'production' && 'https://reference.aspose.org' || 'https://reference-qa.aspose.org' }}
-      AWS_ACCESS_KEY_ID: ${{ github.event.inputs.environment == 'production' && secrets.CEPH_ACCESS_KEY_ID || secrets.CEPH_QA_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ github.event.inputs.environment == 'production' && secrets.CEPH_SECRET_ACCESS_KEY || secrets.CEPH_QA_SECRET_ACCESS_KEY }}
-      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
-      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
-      BUNNY_KEY: ${{ secrets.BUNNY_NET }}
-    steps:
-      - name: Checkout the workflow scripts
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          path: _wf
-          persist-credentials: false
-          sparse-checkout: |
-            .github/actions/site-checkout
-            scripts/reference_shard
+      # From here on in home/: the home pages are built from another choice of files.
 
       - name: Checkout site repo (index pages)
         uses: ./_wf/.github/actions/site-checkout
         with:
           token: ${{ secrets.REPO_TOKEN }}
-          ref: ${{ needs.release.outputs.sha || github.event.inputs.content_sha }}
+          path: home
+          ref: ${{ steps.site.outputs.sha || github.event.inputs.content_sha }}
           cone: "false"
           sparse-checkout: |
             configs
@@ -1131,45 +1118,24 @@ jobs:
         uses: ./_wf/.github/actions/site-checkout
         with:
           token: ${{ secrets.REPO_TOKEN }}
-          ref: ${{ needs.release.outputs.sha || github.event.inputs.content_sha }}
-          path: all
+          ref: ${{ steps.site.outputs.sha || github.event.inputs.content_sha }}
+          path: home/all
           cone: "false"
           sparse-checkout: |
             content/reference.aspose.org
 
-      - name: Setup Python
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: '3.12'
-
-      - name: Install dependencies
-        run: pip install --require-hashes -r _wf/scripts/reference_shard/requirements.txt
-
-      - name: Setup Hugo
-        shell: bash
-        run: |
-          # the archive stays on the runner; its checksum is checked every time
-          archive="$HOME/tools/hugo_extended_withdeploy_0.154.5_linux-amd64.tar.gz"
-          sum="f0bab863f4776e389cfe4eadfd9b9d7507336a8ae60b41d0f8f8eff10321d6c1  $archive"
-          if ! echo "$sum" | sha256sum -c --status - 2>/dev/null; then
-            mkdir -p "$HOME/tools"
-            wget -q -O "$archive" "https://github.com/gohugoio/hugo/releases/download/v0.154.5/$(basename "$archive")"
-            echo "$sum" | sha256sum -c -
-          fi
-          mkdir -p "$RUNNER_TEMP/bin" && tar xf "$archive" -C "$RUNNER_TEMP/bin" hugo
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/bin/hugo" version
-
       - name: Read the ledger and name the families to rebuild
         shell: bash
+        working-directory: home
         run: |
-          python -I _wf/scripts/reference_shard/cli.py plan --environment "$ENVIRONMENT" \
+          python -I "$GITHUB_WORKSPACE"/_wf/scripts/reference_shard/cli.py plan --environment "$ENVIRONMENT" \
             --state "$HOME/reference-shard-state/$ENVIRONMENT/$GITHUB_RUN_ID" $([ "$PUBLISH" = true ] && echo --publish)
 
       - name: Build the sitemap entries of the site pages
         env:
           HUGO_PARAMS_SEARCH_ENABLE: "false"
         shell: bash
+        working-directory: home
         run: |
           set -euo pipefail
           hugo --config "./configs/reference.aspose.org.toml" --renderSegments "sitemap" -b "$BASE_URL" \
@@ -1179,8 +1145,8 @@ jobs:
         uses: ./_wf/.github/actions/site-checkout
         with:
           token: ${{ secrets.REPO_TOKEN }}
-          ref: ${{ needs.release.outputs.sha || github.event.inputs.content_sha }}
-          path: llms-src
+          ref: ${{ steps.site.outputs.sha || github.event.inputs.content_sha }}
+          path: home/llms-src
           cone: "false"
           sparse-checkout: |
             scripts/generator
@@ -1193,6 +1159,7 @@ jobs:
 
       - name: Generate LLM files
         shell: bash
+        working-directory: home
         run: |
           set -euo pipefail
           cd llms-src
@@ -1210,28 +1177,32 @@ jobs:
 
       - name: Leave unpublished platforms out of the pages
         shell: bash
+        working-directory: home
         run: |
-          python -I _wf/scripts/reference_shard/cli.py prune --environment "$ENVIRONMENT" \
+          python -I "$GITHUB_WORKSPACE"/_wf/scripts/reference_shard/cli.py prune --environment "$ENVIRONMENT" \
             --state "$HOME/reference-shard-state/$ENVIRONMENT/$GITHUB_RUN_ID" $([ "$PUBLISH" = true ] && echo --publish)
 
       - name: Add the affected family pages to the home build
         shell: bash
+        working-directory: home
         run: |
-          python -I _wf/scripts/reference_shard/cli.py segments --environment "$ENVIRONMENT" \
+          python -I "$GITHUB_WORKSPACE"/_wf/scripts/reference_shard/cli.py segments --environment "$ENVIRONMENT" \
             --state "$HOME/reference-shard-state/$ENVIRONMENT/$GITHUB_RUN_ID" $([ "$PUBLISH" = true ] && echo --publish)
 
       - name: Build home, 404, ai-agents and the family pages (all languages)
         env:
           HUGO_ENABLEGITINFO: "false"
         shell: bash
+        working-directory: home
         run: |
           hugo --config "./configs/reference.aspose.org.toml" --renderSegments "shared" -b "$BASE_URL" \
                --cleanDestinationDir --minify --environment "$ENVIRONMENT"
 
       - name: Compose, check, commit the ledger, upload, purge and verify
         shell: bash
+        working-directory: home
         run: |
-          python -I _wf/scripts/reference_shard/cli.py publish --environment "$ENVIRONMENT" \
+          python -I "$GITHUB_WORKSPACE"/_wf/scripts/reference_shard/cli.py publish --environment "$ENVIRONMENT" \
             --state "$HOME/reference-shard-state/$ENVIRONMENT/$GITHUB_RUN_ID" $([ "$PUBLISH" = true ] && echo --publish)
 
 
@@ -1291,7 +1262,7 @@ jobs:
 
   cleanup:
     name: wipe workspace
-    needs: [discover, deploy-content, deploy-shared, deploy-sitemap, purge-cdn, compose-full, release, publish, ledger-task]
+    needs: [discover, deploy-content, deploy-shared, deploy-sitemap, purge-cdn, compose-full, one-shard, ledger-task]
     if: ${{ always() && contains(fromJSON('["staging", "production"]'), github.event.inputs.environment) }}
     runs-on: [self-hosted, Linux, gha-selfhosted-test]
     steps:

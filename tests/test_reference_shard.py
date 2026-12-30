@@ -391,6 +391,22 @@ class ContentCheck(Temp):
         purged.assert_called_once_with([("https://reference-qa.aspose.org/sitemap.xml", True)])
 
 
+class Addresses(unittest.TestCase):
+    def test_only_new_links_and_the_changed_shards_are_asked_for(self):
+        def home(*paths):
+            return "".join(f'<a href="{p}">x</a>' for p in paths)
+
+        host = "https://reference.aspose.org"
+        composed = {"en/sitemap.xml": f"<loc>{host}/imaging/go/a/</loc><loc>{host}/note/rust/b/</loc>"}
+        found = cli.publish_addresses(
+            "production", composed,
+            {"en": home("/imaging/", "/imaging/go/", "/note/", "/note/rust/", "/pdf/net/"), "de": home("/de/imaging/go/")},
+            {"en": home("/imaging/", "/note/", "/note/rust/"), "de": home("/de/imaging/go/")},
+            {"imaging/go"}, ["en", "de"])
+        self.assertEqual([u.removeprefix(host) for u in found],
+                         ["/de/imaging/go/", "/imaging/", "/imaging/go/", "/imaging/go/a/", "/pdf/net/"])
+
+
 class Sections(Temp):
     def test_folders_without_an_index_page_get_their_pages(self):
         every = tree(self.dir / "all", {"ar/html/python/Attr.md": "a", "ar/imaging/_index.md": "i",
