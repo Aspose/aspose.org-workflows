@@ -107,9 +107,12 @@ def gate_home(new: dict[str, str], old: dict[str, str | None], exists, environme
         if lost:
             problems.append(f"{lang}: live links that would disappear: {lost[:10]}")
         for shard in [shards] if isinstance(shards, str) else shards:     # what is deployed must be linked
-            index = content_root / lang / shard / "_index.md"
+            if not shard:
+                continue
             path = f"/{'' if lang == 'en' else lang + '/'}{shard}/"
-            if shard and index.is_file() and not is_unlisted(index) and path not in after:
+            # the home lists families, and platforms under them: without a translated family page it shows neither
+            pages = [content_root / lang / name / "_index.md" for name in (shard.split("/")[0], shard)]
+            if all(page.is_file() and not is_unlisted(page) for page in pages) and path not in after:
                 problems.append(f"{lang}: {path} is not linked")
         report[lang] = {"added": sorted(after - before), "removed": sorted(before - after)}
     if problems:

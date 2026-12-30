@@ -145,6 +145,9 @@ class HomePages(Temp):
                        {}):                                                                 # a language lost
             with self.assertRaises(Stop, msg=str(broken)):
                 published.gate_home(broken, old, live.__contains__, "production", "imaging/go", content)
+        # a language without the family page shows no platform of it on the home, so none is required there
+        (content / "en/imaging/_index.md").unlink()
+        published.gate_home({"en": ""}, {"en": ""}, live.__contains__, "production", "imaging/go", content)
         # a rollback may take away what it names, and nothing else
         published.gate_home({"en": ""}, {"en": '<a href="/imaging/go/">g</a>'}, live.__contains__, "production", "",
                             content, may_remove={"imaging/go"})
