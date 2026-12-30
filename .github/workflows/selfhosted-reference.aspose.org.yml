@@ -24,14 +24,14 @@ on:
         type: string
         default: ""
       uploader:
-        description: "One-shard run only: how the shard is sent to storage"
+        description: "One-shard run only. own: send what changed. all: send every file of the shard. hugo: hugo deploy"
         type: choice
-        options: [own, hugo]
+        options: [own, all, hugo]
         default: own
       ledger:
-        description: "bootstrap: create the release ledger from the live files. verify: compare ledger and live"
+        description: "bootstrap: create the ledger from the live files. verify: compare ledger and live. deep-verify: also check every recorded file exists"
         type: choice
-        options: [none, bootstrap, verify]
+        options: [none, bootstrap, verify, deep-verify]
         default: none
 
 # Two concurrent dispatches would interleave uploads into the shared bucket
@@ -65,7 +65,9 @@ jobs:
         with:
           path: _wf
           persist-credentials: false
-          sparse-checkout: .github/actions/site-checkout
+          sparse-checkout: |
+            .github/actions/site-checkout
+            scripts/reference_shard
 
       - name: Checkout site repo (sparse -- en content tree + configs)
         uses: ./_wf/.github/actions/site-checkout
@@ -110,6 +112,27 @@ jobs:
             fi
           done < <(find content/reference.aspose.org/en -mindepth 2 -maxdepth 2 -type d | sed 's#.*/en/##' | sort)
           exit $fail
+
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install --require-hashes -r _wf/scripts/reference_shard/requirements.txt
+
+      # The shard jobs write without the one-shard inventories knowing, so void those before anything is uploaded.
+      - name: Void the storage inventories
+        env:
+          ENVIRONMENT: ${{ github.event.inputs.environment }}
+          AWS_ACCESS_KEY_ID: ${{ github.event.inputs.environment == 'production' && secrets.CEPH_ACCESS_KEY_ID || secrets.CEPH_QA_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ github.event.inputs.environment == 'production' && secrets.CEPH_SECRET_ACCESS_KEY || secrets.CEPH_QA_SECRET_ACCESS_KEY }}
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        shell: bash
+        run: |
+          python -I _wf/scripts/reference_shard/cli.py invalidate --environment "$ENVIRONMENT" \
+            --state "$HOME/reference-shard-state/$ENVIRONMENT/$GITHUB_RUN_ID"
 
   deploy-content:
     name: "deploy / ${{ matrix.family }}-${{ matrix.platform }}"
@@ -828,15 +851,6 @@ jobs:
           python -I _wf/scripts/reference_shard/cli.py publish --environment "$ENVIRONMENT" \
             --state "$HOME/reference-shard-state/$ENVIRONMENT/$GITHUB_RUN_ID" $([ "$PUBLISH" = true ] && echo --publish)
 
-      - name: Check nothing outside the write list changed
-        if: always()
-        shell: bash
-        run: |
-          python -I _wf/scripts/reference_shard/cli.py audit --environment "$ENVIRONMENT" \
-            --state "$HOME/reference-shard-state/$ENVIRONMENT/$GITHUB_RUN_ID" $([ "$PUBLISH" = true ] && echo --publish)
-
-  # --- one-shard run ----------------------------------------------------------------------------------------------
-  # A failure or a cancel in one job skips the writes of the next.
 
   release:
     name: "one shard / build, upload and record ${{ github.event.inputs.shard }}"
@@ -1015,6 +1029,8 @@ jobs:
             --clean-output
 
       - name: Add the Markdown copies and apply the write list
+        env:
+          UPLOADER: ${{ github.event.inputs.uploader }}
         shell: bash
         run: |
           python -I _wf/scripts/reference_shard/cli.py shard-prepare --environment "$ENVIRONMENT" \
@@ -1025,8 +1041,8 @@ jobs:
         env:
           UPLOADER: ${{ github.event.inputs.uploader }}
         shell: bash
-        # Only changed files are sent and nothing is ever deleted, by either tool. "own" lists just this shard's
-        # folders; "hugo" lists the whole bucket first and is kept as the fallback.
+        # Nothing is ever deleted, by either tool. "own" sends what the shard's inventory (or, without one, a listing of
+        # its folders) shows as changed; "hugo" lists the whole bucket first and is kept as the fallback.
         run: |
           for attempt in 1 2 3; do
             if [ "$UPLOADER" = hugo ]; then
@@ -1215,12 +1231,6 @@ jobs:
           python -I _wf/scripts/reference_shard/cli.py publish --environment "$ENVIRONMENT" \
             --state "$HOME/reference-shard-state/$ENVIRONMENT/$GITHUB_RUN_ID" $([ "$PUBLISH" = true ] && echo --publish)
 
-      - name: Check nothing outside the write list changed
-        if: always()
-        shell: bash
-        run: |
-          python -I _wf/scripts/reference_shard/cli.py audit --environment "$ENVIRONMENT" \
-            --state "$HOME/reference-shard-state/$ENVIRONMENT/$GITHUB_RUN_ID" $([ "$PUBLISH" = true ] && echo --publish)
 
   ledger-task:
     name: "one shard / ledger ${{ github.event.inputs.ledger }}"
@@ -1269,15 +1279,12 @@ jobs:
       - name: Run the ledger task
         shell: bash
         run: |
-          python -I _wf/scripts/reference_shard/cli.py ${{ github.event.inputs.ledger }} --environment "$ENVIRONMENT" \
+          task="${{ github.event.inputs.ledger }}"
+          deep=""
+          if [ "$task" = deep-verify ]; then task=verify; deep=--deep; fi
+          python -I _wf/scripts/reference_shard/cli.py "$task" $deep --environment "$ENVIRONMENT" \
             --state "$HOME/reference-shard-state/$ENVIRONMENT/$GITHUB_RUN_ID" $([ "$PUBLISH" = true ] && echo --publish)
 
-      - name: Check nothing outside the ledger changed
-        if: always()
-        shell: bash
-        run: |
-          python -I _wf/scripts/reference_shard/cli.py audit --environment "$ENVIRONMENT" \
-            --state "$HOME/reference-shard-state/$ENVIRONMENT/$GITHUB_RUN_ID" $([ "$PUBLISH" = true ] && echo --publish)
 
   cleanup:
     name: wipe workspace

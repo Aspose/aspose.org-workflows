@@ -29,8 +29,8 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from reference_shard import audit, compose, fragments, ledger, published, purge, sitemap_merge  # noqa: E402
-from reference_shard import snapshot, upload, write_scope  # noqa: E402
+from reference_shard import audit, compose, fragments, inventory, ledger, published, purge  # noqa: E402
+from reference_shard import sitemap_merge, snapshot, upload, write_scope  # noqa: E402
 from reference_shard.common import (CONTENT, HOSTS, Stop, active_languages, check_shard, load_config,  # noqa: E402
                                     page_key, prefix)
 from reference_shard.store import WORKERS, S3Store, parallel, plain, text_of  # noqa: E402
@@ -81,6 +81,7 @@ class Run:
         self.state = Path(args.state)
         self.state.mkdir(parents=True, exist_ok=True)
         self.store = store or S3Store(args.environment)
+        self.store.allow(())    # only the ledger until a step names its write list
         self.ledger = ledger.Ledger(self.store, self.state.parent / f"records-{self.environment}")
         self.timer = Timer()
 
@@ -152,7 +153,7 @@ def target(run: Run) -> tuple[dict, dict]:
 
 def resolve(run: Run) -> None:
     family, platform = check_shard(run.shard, CONTENT)
-    (run.state / "listing-publish.json").unlink(missing_ok=True)     # left by an earlier attempt
+    (run.state / "listing-shard.json").unlink(missing_ok=True)       # left by an earlier attempt
     pages = sum(1 for p in (CONTENT / "en" / family / platform).rglob("*.md") if p.name != "_index.md")
     if pages * len(run.languages()) > BUDGET:
         raise Stop(f"{run.shard} would render {pages * len(run.languages())} pages, over the budget of {BUDGET}")
@@ -184,10 +185,22 @@ def prune(run: Run) -> None:
     say(f"Left out of this build: {len(removed)} folders.\n" + ", ".join(sorted({r.split('/', 1)[1] for r in removed})))
 
 
-def scope(run: Run, job: str, families: set[str] = frozenset()) -> list[str]:
-    """Reduce public/ to the files this job may write."""
+def built_files() -> list[str]:
     public = Path("public")
-    listing = run.load(f"listing-{job}.json")
+    return [p.relative_to(public).as_posix() for p in public.rglob("*") if p.is_file()]
+
+
+def shared_files(run: Run, keys: list[str]) -> dict[str, str]:
+    """{key: storage checksum} of those built files outside a job's own names that storage already has."""
+    found = inventory.existing(run.store, keys, inventory.shared(run.store))
+    if run.publish:
+        inventory.save_shared(run.store, found)
+    return found
+
+
+def scope(run: Run, job: str, listing: dict[str, str], families: set[str] = frozenset()) -> list[str]:
+    """Reduce public/ to the files this job may write. listing: what storage has of the files that depend on it."""
+    public = Path("public")
     write, skipped = write_scope.split(public, job, run.shard, listing, run.languages(), families)
     changed = []
     for key in skipped:
@@ -224,40 +237,68 @@ def shard_prepare(run: Run) -> None:
     if not (run.state / "family" / page_key("en", family)).is_file():
         raise Stop("the build has no family page for this shard")
     run.timer.mark("copies")
-    keys = [p.relative_to(public).as_posix() for p in public.rglob("*") if p.is_file()]
-    folders = upload.folders(keys, run.shard, run.languages())
+    keys, langs = built_files(), run.languages()
+    folders = upload.folders(keys, run.shard, langs)
     run.keep("folders-shard.json", folders)
-    run.keep("listing-shard.json", run.store.listing_in(folders))
-    run.timer.mark(f"listing {len(folders)} folders")
-    write = scope(run, "shard")
+    rules, uploader = upload.matchers(CONFIG), os.environ.get("UPLOADER") or "own"
+    held = inventory.shard_keys(run.store, run.shard, rules) if uploader == "own" else None
+    if held is None:    # first release of the shard, an interrupted run, or a full run since: storage must say
+        listing = run.store.listing_in(folders)
+        run.keep("listing-shard.json", listing)
+        run.timer.mark(f"listing {len(folders)} folders")
+    else:
+        listing = shared_files(run, [k for k in keys if not write_scope.in_shard(k, run.shard, langs)])
+        run.timer.mark("inventory")
+    write = scope(run, "shard", listing)
     if page_key("en", run.shard) not in write:
         raise Stop("the build has no platform page for this shard")
+    hashes = dict(zip(write, parallel(lambda k: inventory.content_hash((public / k).read_bytes()), write)))
+    run.keep("hashes-shard.json", hashes)
+    if uploader == "all":
+        send = write
+    elif held is None:
+        send = upload.differing(public, write, listing, rules)
+    else:   # in the shard: what the inventory does not hold with this content. Shared files: only new ones are listed
+        send = [k for k in write
+                if (held.get(k) != hashes[k] if write_scope.in_shard(k, run.shard, langs) else k not in listing)]
+    run.keep("send-shard.json", send)
+    run.keep("held-shard.json", held or {})
+    run.timer.mark(f"comparing {len(write)} files")
+    say(f"{len(send)} of {len(write)} files differ from storage"
+        + (" (by the shard's inventory)." if held is not None else " (by listing its folders)."))
+    if run.publish:
+        inventory.mark_dirty(run.store, run.shard)
 
 
 def shard_upload(run: Run) -> None:
-    """Send the files of the write list that differ from storage."""
+    """Send the files that differ from storage."""
     if not run.publish:
         return
-    keys = run.load("planned-shard.json")
-    sent = upload.upload(run.store, Path("public"), keys, run.load("listing-shard.json"), upload.matchers(CONFIG))
-    say(f"Uploaded {len(sent)} of {len(keys)} files; the rest already match.")
+    keys = run.load("send-shard.json")
+    run.store.allow(keys)
+    sent = upload.upload(run.store, Path("public"), keys, {}, upload.matchers(CONFIG))
+    say(f"Uploaded {len(sent)} files.")
 
 
 def shard_verify(run: Run) -> None:
-    """Every built file is in storage with the same content and the platform page answers in each language."""
+    """What was sent is in storage with the same content and the platform page answers in each language."""
     if not run.publish:
         return
-    public = Path("public")
-    keys = run.load("planned-shard.json")
+    public, rules = Path("public"), upload.matchers(CONFIG)
+    keys, send = run.load("planned-shard.json"), run.load("send-shard.json")
+    folders = run.load("folders-shard.json")
 
     def differs(key):
         data = run.store.get(key)
         return data is None or plain(data) != plain((public / key).read_bytes())
 
     # A matching checksum settles it. Anything else (hugo deploy compresses differently) is read and compared.
-    existing = run.store.listing_in(run.load("folders-shard.json"))
-    unsure = upload.differing(public, keys, existing, upload.matchers(CONFIG))
-    run.timer.mark(f"checksums, {len(unsure)} to read")
+    if len(send) > len(folders):        # listing the folders takes fewer requests than asking file by file
+        existing = run.store.listing_in(folders)
+    else:
+        existing = inventory.existing(run.store, send, {})
+    unsure = upload.differing(public, send, existing, rules)
+    run.timer.mark(f"checksums of {len(send)} files, {len(unsure)} to read")
     wrong = [key for key, bad in zip(unsure, parallel(differs, unsure)) if bad]
     if wrong:
         raise Stop(f"{len(wrong)} files did not arrive: {wrong[:10]}")
@@ -265,7 +306,8 @@ def shard_verify(run: Run) -> None:
              if page_key(l, run.shard) in keys]
     purge.purge(purge.targets(run.environment, [], run.shard, run.languages()))
     check_urls(pages)
-    say(f"Shard verified: {len(keys)} files in storage, {len(pages)} platform pages answer 200.")
+    inventory.save_shard(run.store, run.shard, rules, run.load("held-shard.json") | run.load("hashes-shard.json"))
+    say(f"Shard verified: {len(keys)} files, {len(send)} of them sent; {len(pages)} platform pages answer 200.")
 
 
 def release(run: Run) -> None:
@@ -281,7 +323,7 @@ def release(run: Run) -> None:
     if not keys:
         built = (p.relative_to(public).as_posix() for p in public.rglob("*") if p.is_file())
         keys = sorted(k for k in built if write_scope.in_shard(k, run.shard, run.languages()))
-    record["pages"] = {key: hashlib.sha256(plain((public / key).read_bytes())).hexdigest()[:20] for key in keys}
+    record["pages"] = {key: inventory.content_hash((public / key).read_bytes()) for key in keys}
     identifier = run.ledger.put(run.shard, record) if run.publish else ""
     (run.state / "releases").mkdir(exist_ok=True)
     run.keep("releases/%s--%s.json" % tuple(run.shard.split("/")), {"shard": run.shard, "release": identifier, "record": record,
@@ -300,14 +342,13 @@ def plan(run: Run) -> None:
         changed |= set(new_releases(run))
         if run.shard:
             changed.add(run.shard)
+    run.timer.mark("ledger")
     added = published.complete_sections(CONTENT, EVERY_PAGE, run.languages())
     ADDED.write_text(json.dumps(added), encoding="utf-8")   # in the workspace, which every checkout cleans
     say(f"Added {len(added)} pages of folders that have no index page, for the sitemap build.")
     run.keep("base.json", base)
     run.keep("changed.json", sorted(changed))
-    listing = run.store.listing()
-    run.keep("listing-publish.json", listing)
-    run.keep("listing-home.json", listing)
+    run.timer.mark(f"index pages for {len(added)} files")
 
 
 def segments(run: Run) -> None:
@@ -391,6 +432,35 @@ def check_content(run: Run, keys: list[str]) -> None:
     retry(items, serves, "still serve other content after the purge", again=purge_again)
 
 
+def recorded(site: dict, records: dict) -> set[str]:
+    """Page keys that published releases name. They were checked when published and nothing is ever deleted."""
+    found = set()
+    for record in [site, *records.values()]:
+        for entries in record["sitemap"].values():
+            found |= {sitemap_merge.key_of(loc) for loc in entries}
+        found |= set(record.get("pages", {}))
+    return found
+
+
+class Exists:
+    """Is there an object for this key? Known keys first, storage for the others, asked once."""
+
+    def __init__(self, store, known: set[str]):
+        self.store, self.known, self.asked = store, known, {}
+
+    def prefetch(self, keys) -> None:
+        unknown = sorted(k for k in set(keys) if k not in self.known and k not in self.asked)
+        found = parallel(lambda k: self.store.head(k) is not None, unknown, inventory.WORKERS)
+        self.asked.update(zip(unknown, found))
+
+    def __call__(self, key: str) -> bool:
+        if key in self.known:
+            return True
+        if key not in self.asked:
+            self.asked[key] = self.store.head(key) is not None
+        return self.asked[key]
+
+
 def check_sitemaps(run: Run, files: dict[str, str], releases: dict, exists, linked: dict[str, set[str]]) -> None:
     """The composed sitemaps against the content files and storage, independently of the composer."""
     known = known_shards(EVERY_PAGE)
@@ -411,9 +481,12 @@ def check_sitemaps(run: Run, files: dict[str, str], releases: dict, exists, link
                 return False
             return exists(page)
 
+        expected = sitemap_merge.expected_keys(EVERY_PAGE, lang)
+        entries = sitemap_merge.parse(files[key], f"merged {key}")[1]
+        exists.prefetch(expected | {sitemap_merge.key_of(loc) for loc in entries})
         platforms = {s for s in releases if f"/{prefix(lang)}{s}/" in linked.get(lang, set())}
         counts = sitemap_merge.verify(lang, run.environment, files[key], EVERY_PAGE, run.shard, listed,
-                                      {"added": [], "updated": [], "removed_outside": []}, platforms)
+                                      {"added": [], "updated": [], "removed_outside": []}, platforms, expected)
         reports.append(f"| {lang} | {counts['listed']} | {counts['in_content_not_deployed']} |")
     say("Sitemap check passed.\n\n| lang | listed | not deployed |\n|---|---|---|\n" + "\n".join(reports))
 
@@ -439,7 +512,6 @@ def publish(run: Run) -> None:
     run.timer.mark("builds and ledger records")
     composed = compose.compose(site, records, run.environment, {s: e["commit"] for s, e in releases.items()})
     run.timer.mark("compose")
-    listing = run.load("listing-publish.json")
     # A full run's shard jobs have uploaded their family pages already; rebuilt here they would lose their sidebar.
     # A rollback rewrites a family page only where the family gains or loses a platform, for the same reason.
     rewritten = set(base["shards"]) ^ set(releases) if rollback else changed if run.shard else set()
@@ -449,11 +521,13 @@ def publish(run: Run) -> None:
             destination = public / path.relative_to(run.state / "family")
             if destination.is_file():
                 shutil.copyfile(path, destination)
-    write_home = scope(run, "home", families)
+    others = [k for k in built_files() if not write_scope.in_home(k, families, langs)]
+    write_home = scope(run, "home", shared_files(run, others), families)
+    listing = inventory.existing(run.store, sorted(set(composed) | set(write_home)), {})
     planned = set(run.load("planned-shard.json", [])) | set(write_home) | set(composed)
-
-    def exists(key):
-        return key in planned or key in listing or run.store.head(key) is not None
+    before = run.ledger.get_many({s: e["release"] for s, e in base["shards"].items()})
+    exists = Exists(run.store, planned | recorded(run.ledger.get(ledger.SITE, base["site"]), before))
+    run.timer.mark("write list and existing files")
 
     new_home, old_home, base_tags = {}, {}, {}
     home_keys = [page_key(lang, "") for lang in langs]
@@ -469,10 +543,11 @@ def publish(run: Run) -> None:
     say("Home gate passed.\n" + "\n".join(
         f"- {lang}: added {r['added']}, removed {r['removed']}" for lang, r in report.items()
         if r["added"] or r["removed"]))
+    run.timer.mark("home gate")
     check_sitemaps(run, composed, releases, exists,
                    {lang: published.links(html, run.environment) for lang, html in new_home.items()})
 
-    run.timer.mark("gates")
+    run.timer.mark("sitemap check")
     files = {key: text.encode("utf-8") for key, text in composed.items()}
     files |= {key: (public / key).read_bytes() for key in write_home}
     # No download where the listing settles it: the stored bytes are the content itself, or the file is still what the
@@ -516,7 +591,8 @@ def publish(run: Run) -> None:
         note(listing)
         return
     folder = run.state / f"snapshot-{state['number']}"
-    written = snapshot.publish(run.store, differing, listing, base_tags, folder, live)
+    run.store.allow(differing)
+    written = snapshot.publish(run.store, differing, listing, base_tags, folder, upload.matchers(CONFIG), live)
     run.timer.mark(f"snapshot and upload of {len(written)} files")
     try:
         purge.purge(purge.targets(run.environment, list(written)))
@@ -585,7 +661,6 @@ def bootstrap(run: Run) -> None:
     """Fill the ledger from the live files. Writes only the ledger; no public file changes."""
     if run.ledger.state() is not None:
         raise Stop("this environment already has a ledger")
-    run.keep("listing-publish.json", run.store.listing())
     site, shards, live = live_records(run)
     composed = compose.compose(site, shards, run.environment)
     for name, text in composed.items():
@@ -612,19 +687,41 @@ def verify(run: Run) -> None:
         raise Stop(f"ledger version {state['number']} and live disagree. Pages missing: {missing}.\n"
                    + "\n".join(drift[:40]))
     say(f"Ledger version {state['number']} agrees with the live files ({len(records)} shards).")
+    if run.args.deep:
+        deep_verify(run, site, records)
+
+
+def deep_verify(run: Run, site: dict, records: dict) -> None:
+    """Every page the ledger or an inventory names is in storage. Lists the whole bucket."""
+    listing = run.store.listing()
+    run.timer.mark(f"listing {len(listing)} objects")
+    named = recorded(site, records)
+    rules = upload.matchers(CONFIG)
+    for held in parallel(lambda shard: inventory.shard_keys(run.store, shard, rules), sorted(records)):
+        named |= set(held or {})
+    absent = sorted(named - set(listing))
+    if absent:
+        raise Stop(f"{len(absent)} recorded files are not in storage (a full run repairs them): {absent[:30]}")
+    say(f"Deep verify: all {len(named)} recorded files are in storage.")
+
+
+def invalidate(run: Run) -> None:
+    """A full run writes pages without the inventories knowing: void them all."""
+    inventory.invalidate(run.store, os.environ.get("GITHUB_RUN_ID", "manual"))
+    say("Inventories voided: the next one-shard run of each shard compares with storage.")
 
 
 def audit_step(run: Run) -> None:
-    job = "publish" if (run.state / "listing-publish.json").is_file() else "shard"
-    listing = run.load(f"listing-{job}.json", {})
+    """After hugo deploy, or a failed shard job that listed its folders: nothing outside the write list changed.
+    Writes by these scripts need no audit: the store refuses any key that is not on the list."""
+    listing = run.load("listing-shard.json", {})
     if not listing:
-        say("Nothing was listed, so nothing was written.")
+        say("No folder listing to compare: writes outside the write list are refused before they happen.")
         return
-    written = set(run.load(f"planned-{job}.json", [])) if run.publish else set()
-    folders = run.load("folders-shard.json", []) if job == "shard" else []
-    changes = audit.changes(listing, run.store.listing_in(folders) if folders else run.store.listing())
+    written = set(run.load("planned-shard.json", [])) if run.publish else set()
+    changes = audit.changes(listing, run.store.listing_in(run.load("folders-shard.json")))
     outside = [k for k in sorted(changes) if not write_scope.allowed_change(k, written)]
-    say(f"Audit ({job}): {len(changes)} objects changed; {len(outside)} outside the write list.")
+    say(f"Audit: {len(changes)} objects changed; {len(outside)} outside the write list.")
     if outside:
         raise Stop(f"objects changed outside the write list: {outside[:30]}")
 
@@ -632,7 +729,7 @@ def audit_step(run: Run) -> None:
 STEPS = {"resolve": resolve, "prune": prune, "shard-prepare": shard_prepare, "shard-upload": shard_upload,
          "shard-verify": shard_verify,
          "release": release, "plan": plan, "segments": segments, "publish": publish, "bootstrap": bootstrap,
-         "verify": verify, "audit": audit_step}
+         "verify": verify, "audit": audit_step, "invalidate": invalidate}
 
 
 def cancelled(signum, frame):
@@ -646,6 +743,7 @@ def main(argv=None, store=None) -> int:
     parser.add_argument("--shard", default=os.environ.get("SHARD", ""))
     parser.add_argument("--state", required=True)
     parser.add_argument("--publish", action="store_true")
+    parser.add_argument("--deep", action="store_true")
     parser.add_argument("--rollback-to", type=int, default=int(os.environ.get("ROLLBACK_TO") or 0))
     args = parser.parse_args(argv)
     signal.signal(signal.SIGTERM, cancelled)

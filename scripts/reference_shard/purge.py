@@ -8,8 +8,10 @@ import urllib.parse
 import urllib.request
 
 from .common import HOSTS, Stop, prefix
+from .store import parallel
 
 API = "https://api.dynabic.com/bn/purge"
+WORKERS = 8
 
 
 def targets(environment: str, keys: list[str], shard: str = "", langs: list[str] = ()) -> list[tuple[str, bool]]:
@@ -32,7 +34,8 @@ def targets(environment: str, keys: list[str], shard: str = "", langs: list[str]
 
 def purge(urls: list[tuple[str, bool]], api_key: str | None = None, opener=urllib.request.urlopen) -> None:
     api_key = api_key or os.environ["BUNNY_KEY"]
-    for url, exact in urls:
+    def one(item):
+        url, exact = item
         query = {"url": url, "async": "true"}
         if exact and url.endswith("/"):
             query["exactPath"] = "true"
@@ -45,3 +48,5 @@ def purge(urls: list[tuple[str, bool]], api_key: str | None = None, opener=urlli
                 if attempt == 5:
                     raise Stop(f"CDN purge failed for {url}: {error}") from error
                 time.sleep(attempt * 10)
+
+    parallel(one, urls, WORKERS)

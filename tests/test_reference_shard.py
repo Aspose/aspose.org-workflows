@@ -18,7 +18,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
-from reference_shard import audit, cli, ledger, llms_merge, published, purge, sitemap_merge, snapshot, upload  # noqa: E402
+from reference_shard import audit, cli, inventory, ledger, llms_merge, published, purge, sitemap_merge, snapshot, upload  # noqa: E402
 from reference_shard import write_scope  # noqa: E402
 from reference_shard.common import Stop, check_shard  # noqa: E402
 from reference_shard.store import S3Store  # noqa: E402
@@ -181,7 +181,7 @@ class Snapshot(Temp):
         old = gzip.compress(b"old home", mtime=0)
         store, client = store_with()
         client.add("index.html", old, ContentEncoding="gzip", Metadata={"md5chksum": "x"})
-        changed = snapshot.publish(store, {"index.html": b"new home"}, {"index.html": "e"}, {}, self.dir)
+        changed = snapshot.publish(store, {"index.html": b"new home"}, {"index.html": "e"}, {}, self.dir, [])
         self.assertEqual(list(changed), ["index.html"])
         data, meta = client.objects["index.html"]
         self.assertEqual(gzip.decompress(data), b"new home")
@@ -200,7 +200,7 @@ class Snapshot(Temp):
     def test_nothing_is_written_if_the_file_moved_on(self):
         store, client = store_with({"a.txt": "live"})
         with self.assertRaises(Stop):
-            snapshot.publish(store, {"a.txt": b"new"}, {}, {"a.txt": "stale-etag"}, self.dir)
+            snapshot.publish(store, {"a.txt": b"new"}, {}, {"a.txt": "stale-etag"}, self.dir, [])
         self.assertEqual(client.objects["a.txt"][0], b"live")
 
     def test_a_failed_write_puts_everything_back(self):
@@ -212,7 +212,7 @@ class Snapshot(Temp):
         client.put_object, real = (lambda **kw: (_ for _ in ()).throw(Error("500"))
                                    if kw["Body"] == b"B" else real(**kw)), client.put_object
         with self.assertRaises(Stop):
-            snapshot.publish(store, {"a.txt": b"A", "b.txt": b"B"}, {}, {}, self.dir)
+            snapshot.publish(store, {"a.txt": b"A", "b.txt": b"B"}, {}, {}, self.dir, [])
         self.assertEqual((client.objects["a.txt"][0], client.objects["b.txt"][0]), (b"a", b"b"))
 
 
@@ -482,7 +482,6 @@ class EndToEnd(Temp):
             self.step(name, publish, state, shard, extra=extra)
         self.build("public", {"index.html": home, "de/index.html": "de", "imaging/index.html": "family"})
         self.step("publish", publish, state, shard, code=code, extra=extra)
-        self.step("audit", publish, state, shard, extra=extra)
 
     def objects(self, public_only=True):
         return {k: v[0] for k, v in self.client.objects.items() if not (public_only and k.startswith("_deploy-state/"))}
@@ -557,6 +556,49 @@ class EndToEnd(Temp):
             self.assertIn(b"imaging/go/", self.objects()["en/sitemap.xml"])
             self.assertEqual(self.objects()["imaging/index.html"], b"f")     # the shard jobs' page stays
             self.step("verify", state="check", shard="")
+
+    def test_a_second_run_of_a_shard_lists_nothing_and_sends_only_what_changed(self):
+        from unittest import mock
+        listed, sent = [], []
+        real_list, real_put = self.client.list_objects_v2, self.client.put_object
+        self.client.list_objects_v2 = lambda **call: listed.append(call["Prefix"]) or real_list(**call)
+
+        def put(**call):
+            if not call["Key"].startswith("_deploy-state/"):
+                sent.append(call["Key"])
+            return real_put(**call)
+
+        self.client.put_object = put
+        with mock.patch.object(cli, "check_urls"), mock.patch.object(cli, "check_content"), \
+                mock.patch.object(purge, "purge"):
+            self.step("bootstrap", publish=True, state="boot", shard="")
+            self.assertEqual(listed, [])
+            self.release_job(True, "first")         # no inventory yet: the shard's folders are listed
+            self.publish_job(True, "first", self.NEW_HOME)
+            listed.clear(), sent.clear()
+            self.release_job(True, "second")
+            self.publish_job(True, "second", self.NEW_HOME)
+            self.assertEqual((listed, sent), ([], []))
+            self.step("verify", state="check", shard="", extra=("--deep",))
+
+    def test_an_interrupted_or_outdated_inventory_is_not_trusted(self):
+        rules = upload.matchers(Path("configs/reference.aspose.org.toml"))
+        inventory.save_shard(self.store, "imaging/go", rules, {"a": "1"})
+        self.assertEqual(inventory.shard_keys(self.store, "imaging/go", rules), {"a": "1"})
+        self.assertIsNone(inventory.shard_keys(self.store, "imaging/go", rules[:0]))      # header rules changed
+        inventory.mark_dirty(self.store, "imaging/go")                                    # upload started
+        self.assertIsNone(inventory.shard_keys(self.store, "imaging/go", rules))
+        inventory.save_shard(self.store, "imaging/go", rules, {"a": "1"})
+        self.step("invalidate", shard="")                                                 # a full run
+        self.assertIsNone(inventory.shard_keys(self.store, "imaging/go", rules))
+
+    def test_a_key_off_the_write_list_is_refused(self):
+        self.store.allow(["a.html"])
+        self.store.put_raw("a.html", b"x", {}, True)
+        self.store.put_raw("_deploy-state/x", b"x", {}, False)
+        with self.assertRaises(Stop):
+            self.store.put_raw("b.html", b"x", {}, True)
+        self.assertNotIn("b.html", self.client.objects)
 
     def test_a_failed_check_after_upload_restores_the_old_files(self):
         from unittest import mock
