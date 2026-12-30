@@ -11,6 +11,7 @@ purged; the candidate files and diffs land in the state folder instead.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures as futures
 import difflib
 import hashlib
 import http.client
@@ -466,11 +467,27 @@ def check_sitemaps(run: Run, files: dict[str, str], releases: dict, exists, link
     known = known_shards(EVERY_PAGE)
     families = {s.split("/")[0] for s in releases}
     hidden_families = {s.split("/")[0] for s in known} - families
-    reports, spent = [], {"reading content": 0.0, "asking storage": 0.0}
-    for lang in run.languages():
-        key = f"{lang}/sitemap.xml"
-        if key not in files:
+    langs = run.languages()
+    for lang in langs:
+        if f"{lang}/sitemap.xml" not in files:
             raise Stop(f"no sitemap would be published for {lang}")
+
+    # Every content file of every language is read: one process per language. Then one batch of questions to storage.
+    started = time.monotonic()
+    with futures.ProcessPoolExecutor(min(len(langs), os.cpu_count() or 1)) as pool:
+        wanted = dict(zip(langs, pool.map(sitemap_merge.expected_keys, [EVERY_PAGE] * len(langs), langs)))
+    read = time.monotonic()
+    ask = set().union(*wanted.values())
+    for lang in langs:
+        entries = sitemap_merge.parse(files[f"{lang}/sitemap.xml"], f"merged {lang}/sitemap.xml")[1]
+        ask |= {sitemap_merge.key_of(loc) for loc in entries}
+    exists.prefetch(ask)
+    print(f"timing: in the sitemap check, reading content {read - started:.1f}s, asking storage "
+          f"{time.monotonic() - read:.1f}s about {len(exists.asked)} keys", flush=True)
+
+    reports = []
+    for lang in langs:
+        key = f"{lang}/sitemap.xml"
 
         def listed(page, lang=lang):
             """A page that is expected in the sitemap: it exists and belongs to nothing unpublished."""
@@ -481,19 +498,10 @@ def check_sitemaps(run: Run, files: dict[str, str], releases: dict, exists, link
                 return False
             return exists(page)
 
-        started = time.monotonic()
-        expected = sitemap_merge.expected_keys(EVERY_PAGE, lang)
-        read = time.monotonic()
-        entries = sitemap_merge.parse(files[key], f"merged {key}")[1]
-        exists.prefetch(expected | {sitemap_merge.key_of(loc) for loc in entries})
-        spent["reading content"] += read - started
-        spent["asking storage"] += time.monotonic() - read
         platforms = {s for s in releases if f"/{prefix(lang)}{s}/" in linked.get(lang, set())}
         counts = sitemap_merge.verify(lang, run.environment, files[key], EVERY_PAGE, run.shard, listed,
-                                      {"added": [], "updated": [], "removed_outside": []}, platforms, expected)
+                                      {"added": [], "updated": [], "removed_outside": []}, platforms, wanted[lang])
         reports.append(f"| {lang} | {counts['listed']} | {counts['in_content_not_deployed']} |")
-    print(f"timing: in the sitemap check, {', '.join(f'{k} {v:.1f}s' for k, v in spent.items())}; "
-          f"storage asked about {len(exists.asked)} keys", flush=True)
     say("Sitemap check passed.\n\n| lang | listed | not deployed |\n|---|---|---|\n" + "\n".join(reports))
 
 
