@@ -852,6 +852,9 @@ jobs:
             --state "$HOME/reference-shard-state/$ENVIRONMENT/$GITHUB_RUN_ID" $([ "$PUBLISH" = true ] && echo --publish)
 
 
+  # --- one-shard run ----------------------------------------------------------------------------------------------
+  # A failure or a cancel in one job skips the writes of the next.
+
   release:
     name: "one shard / build, upload and record ${{ github.event.inputs.shard }}"
     if: contains(fromJSON('["staging", "production"]'), github.event.inputs.environment) && github.event.inputs.shard != '' && github.event.inputs.rollback_to == '' && github.event.inputs.ledger == 'none'
