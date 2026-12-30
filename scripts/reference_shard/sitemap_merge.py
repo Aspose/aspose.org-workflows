@@ -40,7 +40,10 @@ def key_of(url: str) -> str:
     return f"{path}/index.html" if path else "index.html"
 
 
-def in_scope(url: str, lang: str, shard: str) -> bool:
+def in_scope(url: str, lang: str, shard) -> bool:
+    """Is this address the shard's (or, for a list of shards, one of theirs)?"""
+    if not isinstance(shard, str):
+        return any(in_scope(url, lang, one) for one in shard)
     path, family = path_of(url), shard.split("/")[0]
     head = prefix(lang)
     return path == head + family or path == head + shard or path.startswith(f"{head}{shard}/")

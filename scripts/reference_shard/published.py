@@ -86,7 +86,7 @@ def _withdrawn(path: str, lang: str, shards: set[str]) -> bool:
     return any(rest.startswith(f"{s}/") or rest.startswith(f"{s}.") for s in shards) or rest.strip("/") in families
 
 
-def gate_home(new: dict[str, str], old: dict[str, str | None], exists, environment: str, shard: str,
+def gate_home(new: dict[str, str], old: dict[str, str | None], exists, environment: str, shards,
               content_root: Path = CONTENT, may_remove: set[str] = frozenset()) -> dict:
     """Check the new home pages ({language: html}) against the live ones. Raises on any failure; returns the changes."""
     report, problems = {}, []
@@ -106,10 +106,11 @@ def gate_home(new: dict[str, str], old: dict[str, str | None], exists, environme
             problems.append(f"{lang}: links that would return 404: {dead[:10]}")
         if lost:
             problems.append(f"{lang}: live links that would disappear: {lost[:10]}")
-        index = content_root / lang / shard / "_index.md"
-        path = f"/{'' if lang == 'en' else lang + '/'}{shard}/"
-        if shard and index.is_file() and not is_unlisted(index) and path not in after:
-            problems.append(f"{lang}: {path} is not linked")
+        for shard in [shards] if isinstance(shards, str) else shards:     # what is deployed must be linked
+            index = content_root / lang / shard / "_index.md"
+            path = f"/{'' if lang == 'en' else lang + '/'}{shard}/"
+            if shard and index.is_file() and not is_unlisted(index) and path not in after:
+                problems.append(f"{lang}: {path} is not linked")
         report[lang] = {"added": sorted(after - before), "removed": sorted(before - after)}
     if problems:
         raise Stop("home gate failed:\n" + "\n".join(problems))

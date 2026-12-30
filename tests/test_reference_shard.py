@@ -18,7 +18,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
-from reference_shard import audit, cli, inventory, ledger, llms_merge, published, purge, sitemap_merge, snapshot, upload  # noqa: E402
+from reference_shard import audit, changes, cli, inventory, ledger, llms_merge, published, purge, sitemap_merge, snapshot, upload  # noqa: E402
 from reference_shard import write_scope  # noqa: E402
 from reference_shard.common import Stop, check_shard  # noqa: E402
 from reference_shard.store import S3Store, plain  # noqa: E402
@@ -407,6 +407,31 @@ class Addresses(unittest.TestCase):
                          ["/de/imaging/go/", "/imaging/", "/imaging/go/", "/imaging/go/a/", "/pdf/net/"])
 
 
+class Changes(unittest.TestCase):
+    OLD = "a" * 40
+
+    def released(self):
+        return {s: {"commit": self.OLD} for s in ("imaging/go", "imaging/net", "note/rust")} | {
+            "pdf/net": {"commit": "bootstrap"}}
+
+    def run_with(self, *files):
+        return changes.changed(self.released(), "b" * 40, lambda old, new: list(files))
+
+    def test_only_shards_whose_content_changed_are_chosen(self):
+        root = "content/reference.aspose.org"
+        self.assertEqual(self.run_with(f"{root}/de/imaging/go/x.md", f"{root}/en/note/rust.md")[0],
+                         ["imaging/go", "note/rust"])
+        self.assertEqual(self.run_with(f"{root}/en/imaging/_index.md")[0], ["imaging/go", "imaging/net"])
+        self.assertEqual(self.run_with(f"{root}/en/pdf/net/x.md")[0], [])       # no commit to compare with
+
+    def test_shared_files_are_reported_not_acted_on(self):
+        chosen, notes = self.run_with("layouts/_default/single.html", "content/reference.aspose.org/en/3d/go/a.md")
+        self.assertEqual(chosen, [])
+        text = " ".join(notes)
+        for words in ("layouts/_default/single.html", "shard=all", "pdf/net", "3d/go/a.md"):
+            self.assertIn(words, text)
+
+
 class Sections(Temp):
     def test_folders_without_an_index_page_get_their_pages(self):
         every = tree(self.dir / "all", {"ar/html/python/Attr.md": "a", "ar/imaging/_index.md": "i",
@@ -499,21 +524,19 @@ class EndToEnd(Temp):
         self.build("public-sitemap", sitemap | {"sitemap.xml": self.index})
         self.build("llms-output/reference.aspose.org", llms)
 
-    def release_job(self, publish, state):
-        go = bullet("imaging/go/")
+    def release_job(self, publish, state, shard="imaging/go"):
+        line, family = bullet(shard + "/"), shard.split("/")[0]
         self.checkout()
-        self.builds({"en/sitemap.xml": self.urlset(url("imaging/go/")), "de/sitemap.xml": self.urlset(url("de/"))},
-                    {"imaging/go/llms.txt": "g", "imaging/go.md": "g", "llms.txt": self.root_index(go),
-                     "llms-full.txt": self.full(block("imaging/go/")), "imaging/llms.txt": self.family(go),
-                     "llms-manifest.json": json.dumps({"files": ["imaging/go.md"]})})
-        self.step("resolve", publish, state)
-        self.step("prune", publish, state)
-        self.build("public", {"imaging/go/index.html": "go", "media/logo.png": "newer logo",
-                              "imaging/index.html": "family with the shard's sidebar"})
-        self.step("shard-prepare", publish, state)
-        self.step("shard-upload", publish, state)
-        self.step("shard-verify", publish, state)
-        self.step("release", publish, state)
+        self.builds({"en/sitemap.xml": self.urlset(url(shard + "/")), "de/sitemap.xml": self.urlset(url("de/"))},
+                    {f"{shard}/llms.txt": "g", f"{shard}.md": "g", "llms.txt": self.root_index(line),
+                     "llms-full.txt": self.full(block(shard + "/")), f"{family}/llms.txt": self.family(line),
+                     "llms-manifest.json": json.dumps({"files": [f"{shard}.md"]})})
+        self.step("resolve", publish, state, shard)
+        self.step("prune", publish, state, shard)
+        self.build("public", {f"{shard}/index.html": shard, "media/logo.png": "newer logo",
+                              f"{family}/index.html": "family with the shard's sidebar"})
+        for name in ("shard-prepare", "shard-upload", "shard-verify", "release"):
+            self.step(name, publish, state, shard)
 
     def publish_job(self, publish, state, home, shard="imaging/go", extra=(), code=0):
         net, go = bullet("imaging/net/"), bullet("imaging/go/")
@@ -666,6 +689,29 @@ class EndToEnd(Temp):
         before = self.objects()
         self.step("drill", state="drill", shard="", code=0 if self.ENVIRONMENT == "staging" else 1)
         self.assertEqual(self.objects(), before)
+
+    def test_several_shards_are_deployed_and_published_once(self):
+        from unittest import mock
+        with mock.patch.object(cli, "check_urls"), mock.patch.object(cli, "check_content"), \
+                mock.patch.object(purge, "purge"):
+            self.step("bootstrap", publish=True, state="boot", shard="")
+            number = ledger.Ledger(self.store).state()["number"]
+            self.checkout()
+            self.step("choose", True, "many", shard="imaging/net, imaging/go,imaging/go")
+            chosen = json.loads(Path("many/shards.json").read_text())
+            self.assertEqual(chosen, ["imaging/go", "imaging/net"])
+            for shard in chosen:
+                state = "many/shards/" + shard.replace("/", "--")
+                Path(state).mkdir(parents=True)
+                Path(state, "shards.json").write_text(Path("many/shards.json").read_text())
+                self.release_job(True, state, shard)
+            self.step("collect", True, "many", shard="")
+            self.publish_job(True, "many", self.NEW_HOME, shard="")
+            after = ledger.Ledger(self.store).state()
+            self.assertEqual((after["number"], sorted(after["shards"])), (number + 1, chosen))
+            for shard in chosen:
+                self.assertIn(shard.encode() + b"/", plain(self.objects()["en/sitemap.xml"]))
+            self.step("verify", state="check", shard="")
 
     def test_a_cancel_during_upload_restores_the_old_files(self):
         from unittest import mock

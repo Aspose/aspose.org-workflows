@@ -21,6 +21,7 @@ import random
 import re
 import shutil
 import signal
+import subprocess
 import sys
 import time
 import urllib.error
@@ -30,7 +31,7 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from reference_shard import audit, compose, fragments, inventory, ledger, published, purge  # noqa: E402
+from reference_shard import audit, changes, compose, fragments, inventory, ledger, published, purge  # noqa: E402
 from reference_shard import sitemap_merge, snapshot, upload, write_scope  # noqa: E402
 from reference_shard.common import (CONTENT, HOSTS, Stop, active_languages, check_shard, load_config,  # noqa: E402
                                     page_key, prefix)
@@ -97,6 +98,10 @@ class Run:
     def keep(self, name: str, value) -> None:
         (self.state / name).write_text(json.dumps(value), encoding="utf-8")
 
+    def chosen(self) -> list[str]:
+        """The shards this run deploys. None in a rollback and in a full run."""
+        return self.load("shards.json", [self.shard] if self.shard else [])
+
     def languages(self) -> list[str]:
         return active_languages(load_config(CONFIG))
 
@@ -150,6 +155,51 @@ def target(run: Run) -> tuple[dict, dict]:
     return base, dict(base["shards"])
 
 
+# --- which shards ------
+
+def choose(run: Run) -> None:
+    """Turn the shard input (a list, "changed" or "all") into the shards this run deploys."""
+    spec, released = run.shard.strip(), run.base()["shards"]
+    notes = []
+    if spec == "all":
+        chosen = sorted(s for s in released if (CONTENT / "en" / s / "_index.md").is_file())
+        notes = [f"In the ledger but not in the content: {sorted(set(released) - set(chosen))}"] \
+            if set(released) - set(chosen) else []
+    elif spec == "changed":
+        head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        chosen, notes = changes.changed(released, head)
+        chosen = [s for s in chosen if (CONTENT / "en" / s / "_index.md").is_file()]
+    else:
+        chosen = sorted({s.strip() for s in spec.split(",") if s.strip()})
+    for shard in chosen:
+        check_shard(shard, CONTENT)
+    run.keep("shards.json", chosen)
+    say(f"{len(chosen)} shards to deploy: {', '.join(chosen) or 'none, nothing to do'}."
+        + "".join(f"\n- {note}" for note in notes))
+    output = os.environ.get("GITHUB_OUTPUT")
+    if output:
+        with open(output, "a", encoding="utf-8") as handle:
+            handle.write(f"count={len(chosen)}\n")
+
+
+def collect(run: Run) -> None:
+    """Bring what the shards' own state folders hold to where the publish looks."""
+    planned = set()
+    for folder in ("releases", "family"):
+        shutil.rmtree(run.state / folder, ignore_errors=True)
+    for shard in run.chosen():
+        source = run.state / "shards" / shard.replace("/", "--")
+        release_file = source / "releases" / f"{shard.replace('/', '--')}.json"
+        if not release_file.is_file():
+            raise Stop(f"{shard} recorded no release")
+        (run.state / "releases").mkdir(exist_ok=True)
+        shutil.copyfile(release_file, run.state / "releases" / release_file.name)
+        if (source / "family").is_dir():
+            shutil.copytree(source / "family", run.state / "family", dirs_exist_ok=True)
+        planned |= set(json.loads((source / "planned-shard.json").read_text(encoding="utf-8")))
+    run.keep("planned-shard.json", sorted(planned))
+
+
 # --- release job -------------------------------------------------------------------------------------------------
 
 def resolve(run: Run) -> None:
@@ -171,6 +221,8 @@ def prune(run: Run) -> None:
     _, releases = target(run)
     this = tuple(run.shard.split("/")) if run.shard and not run.args.rollback_to else None
     keep = {(lang, *this) for lang in langs} if this else set()
+    # other platforms first published by this same run are listed too
+    keep |= {(lang, *s.split("/")) for lang in langs for s in run.chosen() if s not in releases}
     records = run.ledger.get_many({s: e["release"] for s, e in releases.items() if tuple(s.split("/")) != this})
     for shard, record in records.items():
         family, platform = shard.split("/")
@@ -511,7 +563,7 @@ def check_sitemaps(run: Run, files: dict[str, str], releases: dict, exists, link
             return exists(page)
 
         platforms = {s for s in releases if f"/{prefix(lang)}{s}/" in linked.get(lang, set())}
-        counts = sitemap_merge.verify(lang, run.environment, files[key], EVERY_PAGE, run.shard, listed,
+        counts = sitemap_merge.verify(lang, run.environment, files[key], EVERY_PAGE, run.chosen(), listed,
                                       {"added": [], "updated": [], "removed_outside": []}, platforms, wanted[lang])
         reports.append(f"| {lang} | {counts['listed']} | {counts['in_content_not_deployed']} |")
     say("Sitemap check passed.\n\n| lang | listed | not deployed |\n|---|---|---|\n" + "\n".join(reports))
@@ -546,8 +598,10 @@ def publish(run: Run) -> None:
         site, _ = read_builds(known_shards(EVERY_PAGE), run.environment, langs)   # CONTENT has been pruned
 
     new = {} if rollback else new_releases(run)
-    if run.shard and not rollback and run.shard not in new:
-        raise Stop(f"the state folder holds no release for {run.shard}")
+    chosen = [] if rollback else run.chosen()
+    missing = [s for s in chosen if s not in new]
+    if missing:
+        raise Stop(f"the state folder holds no release for {missing}")
     records = run.ledger.get_many({s: e["release"] for s, e in releases.items() if s not in new})
     for shard, value in new.items():
         records[shard] = value["record"]
@@ -558,9 +612,9 @@ def publish(run: Run) -> None:
     run.timer.mark("compose")
     # A full run's shard jobs have uploaded their family pages already; rebuilt here they would lose their sidebar.
     # A rollback rewrites a family page only where the family gains or loses a platform, for the same reason.
-    rewritten = set(base["shards"]) ^ set(releases) if rollback else changed if run.shard else set()
+    rewritten = set(base["shards"]) ^ set(releases) if rollback else changed if chosen else set()
     families = {s.split("/")[0] for s in rewritten}
-    if run.shard and not rollback:
+    if chosen:
         for path in (run.state / "family").rglob("index.html"):
             destination = public / path.relative_to(run.state / "family")
             if destination.is_file():
@@ -582,7 +636,7 @@ def publish(run: Run) -> None:
             new_home[lang] = (public / key).read_text(encoding="utf-8")
     gone = set(base["shards"]) - set(releases)
     run.timer.mark("home pages")
-    report = published.gate_home(new_home, old_home, exists, run.environment, "" if rollback else run.shard,
+    report = published.gate_home(new_home, old_home, exists, run.environment, chosen,
                                  may_remove=gone)
     say("Home gate passed.\n" + "\n".join(
         f"- {lang}: added {r['added']}, removed {r['removed']}" for lang, r in report.items()
@@ -810,7 +864,7 @@ def audit_step(run: Run) -> None:
         raise Stop(f"objects changed outside the write list: {outside[:30]}")
 
 
-STEPS = {"resolve": resolve, "prune": prune, "shard-prepare": shard_prepare, "shard-upload": shard_upload,
+STEPS = {"choose": choose, "collect": collect, "resolve": resolve, "prune": prune, "shard-prepare": shard_prepare, "shard-upload": shard_upload,
          "shard-verify": shard_verify,
          "release": release, "plan": plan, "segments": segments, "publish": publish, "bootstrap": bootstrap,
          "verify": verify, "drill": drill, "audit": audit_step, "invalidate": invalidate}
