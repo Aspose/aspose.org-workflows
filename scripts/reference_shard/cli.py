@@ -466,7 +466,7 @@ def check_sitemaps(run: Run, files: dict[str, str], releases: dict, exists, link
     known = known_shards(EVERY_PAGE)
     families = {s.split("/")[0] for s in releases}
     hidden_families = {s.split("/")[0] for s in known} - families
-    reports = []
+    reports, spent = [], {"reading content": 0.0, "asking storage": 0.0}
     for lang in run.languages():
         key = f"{lang}/sitemap.xml"
         if key not in files:
@@ -481,13 +481,19 @@ def check_sitemaps(run: Run, files: dict[str, str], releases: dict, exists, link
                 return False
             return exists(page)
 
+        started = time.monotonic()
         expected = sitemap_merge.expected_keys(EVERY_PAGE, lang)
+        read = time.monotonic()
         entries = sitemap_merge.parse(files[key], f"merged {key}")[1]
         exists.prefetch(expected | {sitemap_merge.key_of(loc) for loc in entries})
+        spent["reading content"] += read - started
+        spent["asking storage"] += time.monotonic() - read
         platforms = {s for s in releases if f"/{prefix(lang)}{s}/" in linked.get(lang, set())}
         counts = sitemap_merge.verify(lang, run.environment, files[key], EVERY_PAGE, run.shard, listed,
                                       {"added": [], "updated": [], "removed_outside": []}, platforms, expected)
         reports.append(f"| {lang} | {counts['listed']} | {counts['in_content_not_deployed']} |")
+    print(f"timing: in the sitemap check, {', '.join(f'{k} {v:.1f}s' for k, v in spent.items())}; "
+          f"storage asked about {len(exists.asked)} keys", flush=True)
     say("Sitemap check passed.\n\n| lang | listed | not deployed |\n|---|---|---|\n" + "\n".join(reports))
 
 
