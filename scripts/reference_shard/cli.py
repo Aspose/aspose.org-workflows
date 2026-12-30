@@ -505,6 +505,13 @@ def check_sitemaps(run: Run, files: dict[str, str], releases: dict, exists, link
     say("Sitemap check passed.\n\n| lang | listed | not deployed |\n|---|---|---|\n" + "\n".join(reports))
 
 
+def settled(key: str, content: bytes, etag: str | None, published_files: dict) -> bool:
+    """Does the storage checksum alone show that the object holds this content? Either the stored bytes are the content
+    itself, or the object is still what the last publish wrote and that publish had the same content."""
+    return etag == hashlib.md5(content).hexdigest() or published_files.get(key) == {
+        "plain": hashlib.sha256(content).hexdigest(), "etag": etag}
+
+
 def publish(run: Run) -> None:
     langs, public = run.languages(), Path("public")
     rollback = run.args.rollback_to
@@ -567,13 +574,7 @@ def publish(run: Run) -> None:
     # No download where the listing settles it: the stored bytes are the content itself, or the file is still what the
     # last publish wrote and that publish had the same content.
     known, digest = run.ledger.published(), {k: hashlib.sha256(v).hexdigest() for k, v in files.items()}
-
-    def settled(key):
-        entry = known.get(key)
-        return listing.get(key) == hashlib.md5(files[key]).hexdigest() or bool(
-            entry and entry == {"plain": digest[key], "etag": listing.get(key)})
-
-    unsure = [key for key in files if not settled(key)]
+    unsure = [key for key in files if not settled(key, files[key], listing.get(key), known)]
     live = dict(zip(unsure, parallel(run.store.get, unsure)))
     run.timer.mark(f"downloading {len(unsure)} of {len(files)} files to compare")
     differing = {key: files[key] for key in unsure if live[key] is None or plain(live[key]) != plain(files[key])}
@@ -694,8 +695,12 @@ def verify(run: Run) -> None:
     state = run.base()
     site, records, commits = run.ledger.records(state)
     composed = compose.compose(site, records, run.environment, commits)
-    live = {n: t for n, t in zip(composed, parallel(lambda n: text_of(run.store, n), composed)) if t is not None}
-    drift = differences(composed, live)
+    # Download only what the storage checksum cannot settle: the large sitemaps rarely finish on a slow link.
+    stored, last = inventory.existing(run.store, list(composed), {}), run.ledger.published()
+    unsure = [n for n, text in composed.items() if not settled(n, text.encode("utf-8"), stored.get(n), last)]
+    live = {n: t for n, t in zip(unsure, parallel(lambda n: text_of(run.store, n), unsure)) if t is not None}
+    run.timer.mark(f"reading {len(unsure)} of {len(composed)} files")
+    drift = differences({n: composed[n] for n in unsure}, live)
     missing = [s for s in records if run.store.head(page_key("en", s)) is None]
     if drift or missing:
         raise Stop(f"ledger version {state['number']} and live disagree. Pages missing: {missing}.\n"
