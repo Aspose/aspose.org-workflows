@@ -3,28 +3,17 @@
 # LOCATION: Aspose/aspose.org-workflows  (NOT in Aspose/aspose.org)
 #
 # MT069-2026-09-16-GHA-MINUTES-REARCHITECTURE, PHB-07 (2026-09-17): a
-# manual-only, harmless health check for the self-hosted runner track
-# (design/self_hosted_architecture.md). Never touches any content, secret,
-# or the private Aspose/aspose.org repo -- exists purely to prove the
-# runner's machinery (WSL2 + Docker + a per-job container) actually works,
-# without needing to touch any of the 20 private, deliberately-disabled
-# workflows this mission may never enable or dispatch. Runs a container
-# (per the design's "fresh Docker container per job" model) rather than
-# directly on the runner host.
+# manual-only, harmless health check for the self-hosted runner: it picks up a
+# job and has git and python3. It never touches content, secrets or the private
+# Aspose/aspose.org repo.
 #
-# Not scheduled -- workflow_dispatch only. Safe to leave in place as a
-# reusable health check for this runner going forward.
+# Jobs run host-direct on this runner (docs/operations/self-hosted-runner-setup.md,
+# "Isolation model"), so this check does too. It asked for a per-job container
+# until MT110 (2026-12-31) and was red from 2026-09-18, because the runner
+# service has no docker on its PATH. See selfhosted-host-probe.yml for what a
+# host-direct job can see.
 #
-# STATUS NOTE (2026-09-18, MT069 HC-03/HC-06): this PASSED on 2026-09-17 (run
-# 35254438051) while the runner was started from an interactive shell, and now
-# FAILS at job setup with `docker: command not found` (run 35381073902): once the
-# runner became a systemd service it stopped inheriting the shell's PATH, and
-# the PATH captured in <runner>/.path has no Docker directory. So the "fresh
-# container per job" model this file demonstrates is NOT currently working;
-# the private jobs run host-direct. See selfhosted-host-probe.yml for what a
-# host-direct job can actually see, and docs/operations/self-hosted-runner-setup.md
-# ("Isolation model") for the decision. Kept as the check to re-run if
-# container-per-job is ever adopted.
+# Not scheduled -- workflow_dispatch only.
 
 name: Ops / Self-Hosted Runner Smoke Test
 
@@ -35,15 +24,13 @@ jobs:
   smoke-test:
     runs-on: [self-hosted, wsl2-linux, gha-selfhosted-test]
     timeout-minutes: 5
-    container:
-      image: python:3.13-slim
     steps:
-      - name: Report runner + container identity
+      - name: Report runner identity and required tools
         run: |
           echo "Hostname: $(hostname)"
           echo "User: $(whoami)"
-          echo "Python: $(python --version)"
-          echo "This step ran inside a fresh per-job container on the self-hosted runner."
+          git --version
+          python3 --version
 
       - name: Confirm no private-repo access from this job
         run: |

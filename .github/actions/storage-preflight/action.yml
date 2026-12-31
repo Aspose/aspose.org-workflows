@@ -1,0 +1,25 @@
+name: Check deploy storage before building
+description: Fail in under two minutes when the Ceph bucket cannot be listed (VPN down, endpoint down, keys refused).
+inputs:
+  bucket:
+    description: Bucket the deploy step uploads to
+    required: true
+  endpoint:
+    description: S3 endpoint URL
+    required: true
+  access-key:
+    description: Access key for that endpoint
+    required: true
+  secret-key:
+    description: Secret key for that endpoint
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        BUCKET: ${{ inputs.bucket }}
+        ENDPOINT: ${{ inputs.endpoint }}
+        ACCESS_KEY: ${{ inputs.access-key }}
+        SECRET_KEY: ${{ inputs.secret-key }}
+      run: bash "$GITHUB_ACTION_PATH/preflight.sh"
