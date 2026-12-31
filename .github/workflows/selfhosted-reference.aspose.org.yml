@@ -1,4 +1,6 @@
 name: Self-hosted / reference.aspose.org
+# scripts/reference_shard/rollout.py finds its run by this name.
+run-name: reference ${{ inputs.environment }} ${{ inputs.shard || (inputs.ledger != 'none' && format('ledger {0}', inputs.ledger)) || (inputs.rollback_to && format('rollback {0}', inputs.rollback_to)) || 'full' }} ${{ inputs.publish && 'publish' || 'dry run' }}
 on:
   workflow_dispatch:
     inputs:
