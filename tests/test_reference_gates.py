@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from reference_shard import acceptance, rollout  # noqa: E402
+from reference_shard import acceptance, rollout, sidebar_gate  # noqa: E402
 
 GOOD = dict(homes={"en": {"/imaging/go/"}}, status={"/imaging/go/": 200},
             sitemaps={"en": ["https://reference.aspose.org/imaging/go/probe/"]},
@@ -82,3 +82,10 @@ def test_the_workflow_names_runs_as_rollout_expects():
     name = next(line for line in text.splitlines() if line.startswith("run-name:"))
     assert "reference ${{ inputs.environment }} " in name
     assert "inputs.publish && 'publish' || 'dry run'" in name
+
+
+def test_a_worse_family_page_fails_unless_its_translation_is_missing():
+    before, after = {"en": [3, 0], "it": [0, 0], "de": [2, 5]}, {"en": [0, 0], "it": [0, 10], "de": [3, 5]}
+    failures, accepted = sidebar_gate.worse(before, after, translated=lambda lang: lang != "it")
+    assert [f.split(":")[0] for f in failures] == ["de"]
+    assert [a.split(":")[0] for a in accepted] == ["it"]

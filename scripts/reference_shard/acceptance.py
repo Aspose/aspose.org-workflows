@@ -63,11 +63,14 @@ def locs(body: bytes) -> list[str]:
 
 
 def list_keys(environment: str) -> set[str]:
-    """Every object name of the bucket, one folder level per request so that requests run side by side."""
-    def page(prefix: str):
+    """Every object name of the bucket. Two folder levels are walked so that requests can run side by side; below
+    them a folder is listed whole (every page is a folder, so walking further would cost a request per page)."""
+    def page(prefix: str, delimiter: str):
         keys, folders, token = [], [], None
         while True:
-            query = {"list-type": "2", "prefix": prefix, "delimiter": "/", "max-keys": "1000"}
+            query = {"list-type": "2", "prefix": prefix, "max-keys": "1000"}
+            if delimiter:
+                query["delimiter"] = delimiter
             if token:
                 query["continuation-token"] = token
             root = ET.fromstring(get(f"{LISTINGS[environment]}?{urllib.parse.urlencode(query)}"))
@@ -78,15 +81,16 @@ def list_keys(environment: str) -> set[str]:
             if root.findtext(f"{space}IsTruncated") != "true" or not token:
                 return keys, folders
 
-    found: set[str] = set()
-    with futures.ThreadPoolExecutor(64) as pool:
-        waiting = {pool.submit(page, "")}
-        while waiting:
-            done, waiting = futures.wait(waiting, return_when=futures.FIRST_COMPLETED)
-            for task in done:
-                keys, folders = task.result()
+    found, level = set(), [""]
+    with futures.ThreadPoolExecutor(32) as pool:
+        for _ in range(2):
+            below = []
+            for keys, folders in pool.map(lambda prefix: page(prefix, "/"), level):
                 found.update(keys)
-                waiting |= {pool.submit(page, folder) for folder in folders if not folder.startswith("_deploy-state/")}
+                below += [folder for folder in folders if not folder.startswith("_deploy-state/")]
+            level = below
+        for keys, _ in pool.map(lambda prefix: page(prefix, ""), level):
+            found.update(keys)
     return found
 
 
