@@ -57,6 +57,16 @@ def say(text: str) -> None:
             handle.write(text[:60000] + "\n\n")
 
 
+# seconds a phase is expected to take on the runner (measured 31 December 2026), matched by the start of its name
+BUDGETS = {"builds and ledger records": 15, "compose": 25, "write list and existing files": 30, "sitemap check": 50,
+           "ledger commit": 10, "snapshot and upload": 30, "purge": 20, "content check": 60, "link check": 30}
+SLOW = 1.5
+
+
+def budget_of(name: str) -> int | None:
+    return next((seconds for start, seconds in BUDGETS.items() if name.startswith(start)), None)
+
+
 class Timer:
     """Seconds spent in each part of a step, printed as it happens and listed at the end."""
 
@@ -68,6 +78,9 @@ class Timer:
         now = time.monotonic()
         self.parts.append((name, now - self.last))
         print(f"timing: {name} {now - self.last:.1f}s", flush=True)
+        budget = budget_of(name)
+        if budget and now - self.last > SLOW * budget:
+            print(f"::warning title=Slow phase::{name} took {now - self.last:.0f}s, expected about {budget}s", flush=True)
         self.last = now
 
     def report(self, step: str) -> None:
@@ -329,8 +342,10 @@ def shard_upload(run: Run) -> None:
         return
     keys = run.load("send-shard.json")
     run.store.allow(keys)
-    sent = upload.upload(run.store, Path("public"), keys, {}, upload.matchers(CONFIG))
-    say(f"Uploaded {len(sent)} files.")
+    confirmed: list[str] = []
+    sent = upload.upload(run.store, Path("public"), keys, {}, upload.matchers(CONFIG), confirmed)
+    run.keep("confirmed-shard.json", sorted(confirmed))
+    say(f"Uploaded {len(sent)} files; storage confirmed the checksum of {len(confirmed)}.")
 
 
 def shard_verify(run: Run) -> None:
@@ -345,13 +360,15 @@ def shard_verify(run: Run) -> None:
         data = run.store.get(key)
         return data is None or plain(data) != plain((public / key).read_bytes())
 
-    # A matching checksum settles it. Anything else (hugo deploy compresses differently) is read and compared.
-    if len(send) > len(folders):        # listing the folders takes fewer requests than asking file by file
+    # What the upload confirmed needs no second question. For the rest a matching checksum settles it; anything else
+    # (hugo deploy compresses differently) is read and compared.
+    ask = sorted(set(send) - set(run.load("confirmed-shard.json", [])))
+    if len(ask) > len(folders):         # listing the folders takes fewer requests than asking file by file
         existing = run.store.listing_in(folders)
     else:
-        existing = inventory.existing(run.store, send, {})
-    unsure = upload.differing(public, send, existing, rules)
-    run.timer.mark(f"checksums of {len(send)} files, {len(unsure)} to read")
+        existing = inventory.existing(run.store, ask, {})
+    unsure = upload.differing(public, ask, existing, rules)
+    run.timer.mark(f"checksums of {len(ask)} of {len(send)} files, {len(unsure)} to read")
     wrong = [key for key, bad in zip(unsure, parallel(differs, unsure)) if bad]
     if wrong:
         raise Stop(f"{len(wrong)} files did not arrive: {wrong[:10]}")
@@ -538,8 +555,10 @@ def check_sitemaps(run: Run, files: dict[str, str], releases: dict, exists, link
 
     # Every content file of every language is read: one process per language. Then one batch of questions to storage.
     started = time.monotonic()
+    cache = run.state.parent / "expected-keys"
     with futures.ProcessPoolExecutor(min(len(langs), os.cpu_count() or 1)) as pool:
-        wanted = dict(zip(langs, pool.map(sitemap_merge.expected_keys, [EVERY_PAGE] * len(langs), langs)))
+        wanted = dict(zip(langs, pool.map(sitemap_merge.cached_keys, [EVERY_PAGE] * len(langs), langs,
+                                          [cache] * len(langs))))
     read = time.monotonic()
     ask = set().union(*wanted.values())
     for lang in langs:
