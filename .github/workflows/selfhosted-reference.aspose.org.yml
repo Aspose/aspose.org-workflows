@@ -404,7 +404,9 @@ jobs:
         with:
           path: _wf
           persist-credentials: false
-          sparse-checkout: .github/actions/site-checkout
+          sparse-checkout: |
+            .github/actions/site-checkout
+            scripts/reference_shard
 
       - name: Checkout site repo (sparse)
         uses: ./_wf/.github/actions/site-checkout
@@ -457,6 +459,21 @@ jobs:
             echo "url=https://reference-qa.aspose.org" >> "$GITHUB_ENV"
           fi
 
+      - name: Install the release ledger's dependencies
+        run: pip install --require-hashes -r _wf/scripts/reference_shard/requirements.txt
+
+      # A full run that stops early must leave only published platforms listed, so this job builds nothing else.
+      - name: Leave unpublished platforms out of the pages
+        env:
+          AWS_ACCESS_KEY_ID: ${{ github.event.inputs.environment == 'production' && secrets.CEPH_ACCESS_KEY_ID || secrets.CEPH_QA_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ github.event.inputs.environment == 'production' && secrets.CEPH_SECRET_ACCESS_KEY || secrets.CEPH_QA_SECRET_ACCESS_KEY }}
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        shell: bash
+        run: |
+          python -I "$GITHUB_WORKSPACE"/_wf/scripts/reference_shard/cli.py prune --environment "${{ github.event.inputs.environment }}" \
+            --state "$HOME/reference-shard-state/${{ github.event.inputs.environment }}/$GITHUB_RUN_ID"
+
       - name: Build shared segment (home pages + 404, all languages)
         env:
           HUGO_ENABLEGITINFO: "false"
@@ -478,6 +495,7 @@ jobs:
           path: llms-src
           cone: "false"
           sparse-checkout: |
+            configs
             scripts/generator
             scripts/pipeline/core
             data
@@ -495,6 +513,18 @@ jobs:
       - name: Keep pdf/java class pages out of the LLM files (ST-329 is parked)
         run: |
           find llms-src/content/reference.aspose.org/en/pdf/java -maxdepth 1 -type f -name '*.md' ! -name '_index.md' -delete
+
+      - name: Leave unpublished platforms out of the LLM files
+        env:
+          AWS_ACCESS_KEY_ID: ${{ github.event.inputs.environment == 'production' && secrets.CEPH_ACCESS_KEY_ID || secrets.CEPH_QA_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ github.event.inputs.environment == 'production' && secrets.CEPH_SECRET_ACCESS_KEY || secrets.CEPH_QA_SECRET_ACCESS_KEY }}
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        shell: bash
+        working-directory: llms-src
+        run: |
+          python -I "$GITHUB_WORKSPACE"/_wf/scripts/reference_shard/cli.py prune --environment "${{ github.event.inputs.environment }}" \
+            --state "$HOME/reference-shard-state/${{ github.event.inputs.environment }}/$GITHUB_RUN_ID"
 
       - name: Generate LLM files
         working-directory: llms-src
@@ -563,7 +593,9 @@ jobs:
         with:
           path: _wf
           persist-credentials: false
-          sparse-checkout: .github/actions/site-checkout
+          sparse-checkout: |
+            .github/actions/site-checkout
+            scripts/reference_shard
 
       - name: Checkout site repo (sparse -- ALL reference content)
         uses: ./_wf/.github/actions/site-checkout
@@ -599,6 +631,26 @@ jobs:
           else
             echo "url=https://reference-qa.aspose.org" >> "$GITHUB_ENV"
           fi
+
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+
+      - name: Install the release ledger's dependencies
+        run: pip install --require-hashes -r _wf/scripts/reference_shard/requirements.txt
+
+      # A full run that stops early must leave only published platforms listed, so this job builds nothing else.
+      - name: Leave unpublished platforms out of the sitemaps
+        env:
+          AWS_ACCESS_KEY_ID: ${{ github.event.inputs.environment == 'production' && secrets.CEPH_ACCESS_KEY_ID || secrets.CEPH_QA_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ github.event.inputs.environment == 'production' && secrets.CEPH_SECRET_ACCESS_KEY || secrets.CEPH_QA_SECRET_ACCESS_KEY }}
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        shell: bash
+        run: |
+          python -I "$GITHUB_WORKSPACE"/_wf/scripts/reference_shard/cli.py prune --environment "${{ github.event.inputs.environment }}" \
+            --state "$HOME/reference-shard-state/${{ github.event.inputs.environment }}/$GITHUB_RUN_ID"
 
       - name: Build sitemaps (sitemapindex + one urlset per language, no HTML)
         env:
