@@ -101,6 +101,21 @@ class SelfHostedWorkflows(unittest.TestCase):
                  "github.event.inputs.ledger == 'none'")
         self.assertEqual(own.count(guard), 2)
 
+    def test_a_stopped_full_run_lists_only_published_platforms(self):
+        # Every job that uploads pages or files listing platforms first prunes to what the ledger names.
+        own = read("selfhosted-reference.aspose.org.yml").split(ONE_SHARD)[0]
+        jobs = dict(re.findall(r"(?ms)^  ([a-z-]+):\n(.*?)(?=^  [a-z-]+:\n|\Z)", own.split("\njobs:\n")[1]))
+        writers = {name for name, body in jobs.items() if "hugo deploy" in body}
+        self.assertEqual(writers, {"deploy-content", "deploy-shared", "deploy-sitemap"})  # deploy-content: one shard
+        for name in ("deploy-shared", "deploy-sitemap"):
+            body = jobs[name]
+            self.assertLess(body.index("cli.py prune"), body.index("hugo --config"), name)
+            step = body[:body.index("cli.py prune")].rsplit("\n      - name:", 1)[1]
+            self.assertNotIn("continue-on-error", step, name)      # no ledger, no upload
+        shared = jobs["deploy-shared"]
+        self.assertLess(shared.index("working-directory: llms-src\n        run: |\n          python -I"),
+                        shared.index("llms-generator.py"))
+
     def test_recording_never_fails_a_full_deploy(self):
         own = read("selfhosted-reference.aspose.org.yml")
         shard_job = own.split("\n  deploy-content:")[1].split("\n  deploy-shared:")[0]
