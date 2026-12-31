@@ -25,6 +25,11 @@ def pair(site):
     return read(f"{site}.aspose.org.yml"), read(f"selfhosted-{site}.aspose.org.yml")
 
 
+def shard_script():
+    """The steps of one shard, which the one-shard job runs for each shard it deploys."""
+    return (WORKFLOWS.parents[1] / "scripts" / "reference_shard" / "shard.sh").read_text(encoding="utf-8")
+
+
 def concurrency_group(text):
     return re.search(r"^concurrency:\n  group: (.+)$", text, re.M).group(1)
 
@@ -74,13 +79,13 @@ class SelfHostedWorkflows(unittest.TestCase):
 
     def test_one_shard_jobs_never_force_or_delete(self):
         own = read("selfhosted-reference.aspose.org.yml")
-        shard_jobs = own.split(ONE_SHARD)[1].split("\n  cleanup:")[0]
+        shard_jobs = own.split(ONE_SHARD)[1].split("\n  cleanup:")[0] + shard_script()
         self.assertNotIn("--force", shard_jobs.replace("No --force", ""))
         self.assertEqual(shard_jobs.count("hugo deploy "), 1)
         self.assertIn("--maxDeletes 0", shard_jobs)
 
     def test_one_shard_builds_use_the_full_run_flags(self):
-        own = read("selfhosted-reference.aspose.org.yml")
+        own = read("selfhosted-reference.aspose.org.yml") + shard_script()
         # the full run's use of each segment, plus the shard jobs': the shard and the site each get their own sitemap
         for segment, uses in (("shared", 3), ("sitemap", 5), ("target", 2)):
             self.assertEqual(own.count(f'--renderSegments "{segment}"'), uses, segment)
@@ -88,7 +93,7 @@ class SelfHostedWorkflows(unittest.TestCase):
     def test_the_shard_build_renders_the_family_page_like_the_full_run(self):
         own = read("selfhosted-reference.aspose.org.yml")
         self.assertIn('path = "{/%s,/%s/%s,/%s/%s/**}"', own.split(ONE_SHARD)[0])
-        self.assertIn('path = "{/%s,/%s,/%s/**}"\\n\' "${SHARD%/*}" "$SHARD" "$SHARD"', own.split(ONE_SHARD)[1])
+        self.assertIn('path = "{/%s,/%s,/%s/**}"\\n\' "${SHARD%/*}" "$SHARD" "$SHARD"', shard_script())
 
     def test_full_run_jobs_are_off_for_a_shard(self):
         own = full_run(read("selfhosted-reference.aspose.org.yml"))
