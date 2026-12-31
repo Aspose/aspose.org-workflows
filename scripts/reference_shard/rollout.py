@@ -22,11 +22,16 @@ class Failed(Exception):
     pass
 
 
-def gh(*args: str) -> str:
-    result = subprocess.run(["gh", *args], capture_output=True, text=True, encoding="utf-8")
-    if result.returncode:
-        raise Failed(f"gh {' '.join(args[:3])}: {result.stderr.strip()[:300]}")
-    return result.stdout
+def gh(*args: str, run=subprocess.run, sleep=time.sleep) -> str:
+    """Reading is repeated through a network fault. A dispatch is not: it may have reached GitHub."""
+    attempts = 20 if args[:2] in (("run", "list"), ("run", "view")) else 1
+    for attempt in range(1, attempts + 1):
+        result = run(["gh", *args], capture_output=True, text=True, encoding="utf-8")
+        if not result.returncode:
+            return result.stdout
+        if attempt < attempts:
+            sleep(30)
+    raise Failed(f"gh {' '.join(args[:3])}: {result.stderr.strip()[:300]}")
 
 
 def title(environment: str, shards: str, publish: bool) -> str:
