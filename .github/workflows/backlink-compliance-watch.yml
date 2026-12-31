@@ -15,14 +15,6 @@
 # analysis/threat_assessment.md and dossiers/backlink-compliance-watch.md in
 # the mission's evidence bundle for the full reasoning.
 #
-# Known, deferred, non-blocking fragility (HP-06, static review): the
-# regression-check step consumes the audit step's output without checking
-# its outcome first -- if the audit step fails, the regression step may
-# crash with a less-clear error instead of skipping cleanly. The
-# issue-creation step still fires correctly either way (checks both steps'
-# outcome), so this does not block migration; not fixed here (out of scope
-# for this taskcard, tracked as a low-priority static-review finding).
-#
 # Required secrets (set in Aspose/aspose.org-workflows, same ones the SEO
 # templates and the canary already use -- not new exposure):
 #   REPO_TOKEN   - PAT with repo (full) scope on Aspose/aspose.org -- PRIMARY.
@@ -83,42 +75,49 @@ jobs:
 
       - name: Check for backlink compliance regressions
         id: regression
+        if: steps.audit.outcome == 'success'
         continue-on-error: true
         run: |
+          code=0
           python scripts/ci/checks/check_backlink_regression.py \
             backlink-audit-results.json \
-            data/backlinks/baseline-compliance-counts.json
+            data/backlinks/baseline-compliance-counts.json || code=$?
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          exit $code
 
-      - name: Create issue on confirmed regression (on the private Aspose/aspose.org repo)
+      # One open issue on the private repo, where the content fix happens: opened on the first red run,
+      # commented on while it stays red, closed by the first green run.
+      - name: Keep one regression issue while red (on the private Aspose/aspose.org repo)
         if: steps.audit.outcome == 'failure' || steps.regression.outcome == 'failure'
-        uses: actions/github-script@v7
-        with:
-          # Explicit github-token override: the default `github.token` is scoped
-          # only to THIS repo (aspose.org-workflows); this issue belongs on the
-          # private content repo instead, so it needs the cross-repo token.
-          github-token: ${{ secrets.REPO_TOKEN || secrets.GH_TOKEN }}
-          script: |
-            const today = new Date().toISOString().slice(0, 10);
-            const body = `## Backlink Compliance Regression — ${today}\n\n` +
-              (`${{ steps.audit.outcome }}` === 'failure'
-                ? 'The full-site backlink_audit.py run itself failed/crashed -- see the workflow log.\n'
-                : 'One or more families now have MORE blocking backlink-compliance violations ' +
-                  '(WRONG_TARGET / OVER_LIMIT / BLOCKED_TARGET / WRONG_ANCHOR_TEXT / DUPLICATE_LINK / ' +
-                  'DUPLICATE_SUBDOMAIN) than data/backlinks/baseline-compliance-counts.json records -- ' +
-                  'see the workflow log for the exact per-family diff.\n') +
-              '\nTo accept as known, update the baseline file with a documented reason. ' +
-              'To fix for real, run backlink_backfill.py.\n' +
-              `\n\nTriggered by: [workflow run](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}) (Aspose/aspose.org-workflows, migrated public execution -- MT069 PHB-06).`;
-            // Explicit owner/repo (NOT context.repo, which would resolve to
-            // aspose.org-workflows -- this issue must land on the private repo
-            // where the actual content-fix work happens).
-            await github.rest.issues.create({
-              owner: 'Aspose',
-              repo: 'aspose.org',
-              title: `Backlink compliance regression — ${today}`,
-              body: body,
-              labels: ['backlink-compliance-watch'],
-            });
+        env:
+          GH_TOKEN: ${{ secrets.REPO_TOKEN || secrets.GH_TOKEN }}
+          CODE: ${{ steps.regression.outputs.code }}
+        run: |
+          if [ "$CODE" = "1" ]; then
+            what="New backlink defects that are not in data/backlinks/baseline-compliance-counts.json. The workflow log names each one (status | page | target). Fix the pages, or accept them by regenerating the baseline (see check_backlink_regression.py)."
+          else
+            what="The audit or the check could not measure compliance, which is not a pass. See the CANNOT MEASURE line in the workflow log."
+          fi
+          body="$what
+          Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          existing=$(gh issue list --repo Aspose/aspose.org --label backlink-compliance-watch --state open --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --repo Aspose/aspose.org --body "$body"
+          else
+            gh issue create --repo Aspose/aspose.org --label backlink-compliance-watch \
+              --title "Backlink compliance watch is failing" --body "$body"
+          fi
+
+      - name: Close the regression issue once green
+        if: steps.regression.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.REPO_TOKEN || secrets.GH_TOKEN }}
+        run: |
+          # Listed into a variable first, so that a failed listing fails the step.
+          open=$(gh issue list --repo Aspose/aspose.org --label backlink-compliance-watch --state open --limit 100 --json number --jq '.[].number')
+          for n in $open; do
+            gh issue close "$n" --repo Aspose/aspose.org --comment "Resolved: no backlink defects outside the baseline. ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          done
 
       - name: Open or update a tracking issue if this run itself failed (on this repo, matching SEO-template convention)
         if: failure()
