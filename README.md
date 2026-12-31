@@ -68,7 +68,6 @@ Details, schedules and run commands are in the [workflow index](.github/workflow
 | Monitor / Backlink Compliance Watch (full-site regression ratchet) | [`backlink-compliance-watch.yml`](.github/workflows/backlink-compliance-watch.yml) |
 | Monitor / Onboarding Integrity Check (weekly) | [`ci-onboarding-integrity-weekly.yml`](.github/workflows/ci-onboarding-integrity-weekly.yml) |
 | Monitor / Install Defect Sweep (durability) | [`install-literal-sweep.yml`](.github/workflows/install-literal-sweep.yml) |
-| Monitor / Launch Dashboard (weekly) | [`launch-dashboard-weekly.yml`](.github/workflows/launch-dashboard-weekly.yml) |
 | Monitor / Locale Table Parity (weekly) | [`locale-table-parity-weekly.yml`](.github/workflows/locale-table-parity-weekly.yml) |
 | Monitor / Maven Publish Watcher | [`maven-publish-watcher.yml`](.github/workflows/maven-publish-watcher.yml) |
 | Monitor / Package Publish Watch (pypi/nuget/npm/go/cargo) | [`package-publish-watch.yml`](.github/workflows/package-publish-watch.yml) |

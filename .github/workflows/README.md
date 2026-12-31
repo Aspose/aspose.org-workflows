@@ -104,7 +104,6 @@ gh workflow run $W -f environment=staging -f rollback_to=<version> -f publish=tr
 | [Monitor / Backlink Compliance Watch (full-site regression ratchet)](https://github.com/Aspose/aspose.org-workflows/actions/workflows/backlink-compliance-watch.yml) | `backlink-compliance-watch.yml` | Full-site backlink regression check | Daily 11:00; manual | `gh workflow run backlink-compliance-watch.yml` |
 | [Monitor / Install Defect Sweep (durability)](https://github.com/Aspose/aspose.org-workflows/actions/workflows/install-literal-sweep.yml) | `install-literal-sweep.yml` | Look for install instruction defects | Mon 11:00; manual | `gh workflow run install-literal-sweep.yml` |
 | [Monitor / Onboarding Integrity Check (weekly)](https://github.com/Aspose/aspose.org-workflows/actions/workflows/ci-onboarding-integrity-weekly.yml) | `ci-onboarding-integrity-weekly.yml` | Onboarding integrity check | Mon 06:15; manual | `gh workflow run ci-onboarding-integrity-weekly.yml` |
-| [Monitor / Launch Dashboard (weekly)](https://github.com/Aspose/aspose.org-workflows/actions/workflows/launch-dashboard-weekly.yml) | `launch-dashboard-weekly.yml` | Launch dashboard | Manual | `gh workflow run launch-dashboard-weekly.yml` |
 | [Monitor / Locale Table Parity (weekly)](https://github.com/Aspose/aspose.org-workflows/actions/workflows/locale-table-parity-weekly.yml) | `locale-table-parity-weekly.yml` | Report-only locale table parity scan | Mon 03:17; manual | `gh workflow run locale-table-parity-weekly.yml` |
 
 ## Test
