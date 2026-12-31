@@ -1,5 +1,6 @@
 import json
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -75,6 +76,22 @@ def test_dispatch_waits_for_an_idle_workflow_and_takes_only_its_own_run():
 
     assert rollout.dispatch("staging", "a/x", True, "sha", "main", call=call, sleep=lambda s: None) == 2
     assert len(dispatched) == 1
+
+
+def test_a_network_fault_does_not_stop_a_read_but_a_dispatch_is_never_repeated():
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        failed = len(calls) < 3
+        return types.SimpleNamespace(returncode=int(failed), stdout="ok", stderr="TLS handshake timeout")
+
+    assert rollout.gh("run", "view", "1", run=run, sleep=lambda s: None) == "ok"
+    assert len(calls) == 3
+    calls.clear()
+    with pytest.raises(rollout.Failed, match="TLS"):
+        rollout.gh("workflow", "run", "x.yml", run=run, sleep=lambda s: None)
+    assert len(calls) == 1
 
 
 def test_the_workflow_names_runs_as_rollout_expects():
