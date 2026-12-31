@@ -1,7 +1,11 @@
 """Read sitemaps, and check them against the content files and storage."""
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import re
+import subprocess
 import urllib.parse
 from pathlib import Path
 
@@ -47,6 +51,24 @@ def in_scope(url: str, lang: str, shard) -> bool:
     path, family = path_of(url), shard.split("/")[0]
     head = prefix(lang)
     return path == head + family or path == head + shard or path.startswith(f"{head}{shard}/")
+
+
+def cached_keys(content_root: Path, lang: str, cache: Path) -> set[str]:
+    """expected_keys, kept by what it depends on: the committed tree of the language's folder and this file."""
+    found = subprocess.run(["git", "-C", str(content_root / lang), "rev-parse", "HEAD:./"], capture_output=True,
+                           text=True)
+    if found.returncode:        # not a git checkout: nothing to key on
+        return expected_keys(content_root, lang)
+    code = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12]
+    saved = cache / f"{lang}-{found.stdout.strip()}-{code}.json"
+    if saved.is_file():
+        return set(json.loads(saved.read_text(encoding="utf-8")))
+    keys = expected_keys(content_root, lang)
+    cache.mkdir(parents=True, exist_ok=True)
+    partial = saved.with_suffix(f".{os.getpid()}")
+    partial.write_text(json.dumps(sorted(keys)), encoding="utf-8")
+    partial.replace(saved)      # complete or absent, also with two runs at once
+    return keys
 
 
 def expected_keys(content_root: Path, lang: str) -> set[str]:

@@ -120,9 +120,11 @@ class S3Store:
             arguments["ACL"] = "public-read"
         return arguments
 
-    def put_raw(self, key: str, data: bytes, meta: dict, public: bool) -> None:
+    def put_raw(self, key: str, data: bytes, meta: dict, public: bool) -> str:
+        """The checksum storage reports for what it received ("" when it reports none)."""
         self._check(key)
-        self._call("put_object", Key=key, Body=data, **self._headers(meta, public))
+        reply = self._call("put_object", Key=key, Body=data, **self._headers(meta, public))
+        return ((reply or {}).get("ETag") or "").strip('"')
 
     def copy(self, source: str, key: str, meta: dict | None = None, public: bool = False) -> None:
         """Copy inside the bucket: no bytes travel. With meta, the copy gets those headers; without, the source's.

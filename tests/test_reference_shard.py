@@ -8,6 +8,7 @@ Run from repo root:
 import gzip
 import hashlib
 import io
+import subprocess
 import json
 import sys
 import tempfile
@@ -86,6 +87,7 @@ class FakeClient:
             raise Error("500")
         meta.pop("ACL", None)
         self.objects[Key] = (Body, meta)
+        return {"ETag": f'"{hashlib.md5(Body).hexdigest()}"'}
 
 
 def store_with(objects=None):
@@ -650,6 +652,42 @@ class EndToEnd(Temp):
             self.publish_job(True, "second", self.NEW_HOME)
             self.assertEqual((listed, sent), ([], []))
             self.step("verify", state="check", shard="", extra=("--deep",))
+
+    def test_uploaded_files_are_not_asked_about_again(self):
+        from unittest import mock
+        asked = []
+        real_head = self.client.head_object
+        self.client.head_object = lambda **call: asked.append(call["Key"]) or real_head(**call)
+        with mock.patch.object(cli, "check_urls"), mock.patch.object(cli, "check_content"), \
+                mock.patch.object(purge, "purge"):
+            self.step("bootstrap", publish=True, state="boot", shard="")
+            self.checkout()
+            self.release_job(True, "first")
+        sent = json.loads(Path("first/send-shard.json").read_text())
+        self.assertTrue(sent)
+        self.assertEqual(json.loads(Path("first/confirmed-shard.json").read_text()), sorted(sent))
+        # nothing of the shard was asked about one by one: not before the upload (listed) and not after it
+        self.assertEqual([key for key in asked if key in sent and key.startswith("imaging/go/")], [])
+
+    def test_a_slow_phase_is_announced(self):
+        import contextlib
+        from unittest import mock
+        timer, output = cli.Timer(), io.StringIO()
+        with contextlib.redirect_stdout(output), mock.patch.object(cli.time, "monotonic", return_value=timer.last + 80):
+            timer.mark("sitemap check")
+        self.assertIn("::warning title=Slow phase::sitemap check", output.getvalue())
+
+    def test_expected_keys_are_kept_by_the_content_they_come_from(self):
+        content = tree(self.dir / "repo", {"en/a/b/_index.md": "---\n---\n"})
+        git = lambda *a: subprocess.run(["git", "-C", str(self.dir / "repo"), "-c", "user.name=t", "-c",
+                                         "user.email=t@t", *a], check=True, capture_output=True)
+        git("init", "-q"), git("add", "-A"), git("commit", "-qm", "1")
+        first = sitemap_merge.cached_keys(content, "en", self.dir / "cache")
+        self.assertEqual(first, sitemap_merge.expected_keys(content, "en"))
+        self.assertEqual(sitemap_merge.cached_keys(content, "en", self.dir / "cache"), first)
+        tree(self.dir / "repo", {"en/a/b/new.md": "---\n---\n"})
+        git("add", "-A"), git("commit", "-qm", "2")
+        self.assertNotEqual(sitemap_merge.cached_keys(content, "en", self.dir / "cache"), first)
 
     def test_an_interrupted_or_outdated_inventory_is_not_trusted(self):
         rules = upload.matchers(Path("configs/reference.aspose.org.toml"))

@@ -81,8 +81,10 @@ def differing(public: Path, keys: list[str], existing: dict[str, str], rules) ->
     return [key for key, different in zip(keys, parallel(differs, keys)) if different]
 
 
-def upload(store, public: Path, keys: list[str], existing: dict[str, str], rules) -> list[str]:
-    """Send the files that differ, with public read like the rest of the site. Returns the keys sent."""
+def upload(store, public: Path, keys: list[str], existing: dict[str, str], rules,
+           confirmed: list[str] | None = None) -> list[str]:
+    """Send the files that differ, with public read like the rest of the site. Returns the keys sent. Those whose
+    checksum storage reported back as the bytes sent are added to confirmed."""
     changed = differing(public, keys, existing, rules)
     if not changed:
         return []
@@ -90,7 +92,8 @@ def upload(store, public: Path, keys: list[str], existing: dict[str, str], rules
 
     def send(key):
         raw, meta = stored(key, (public / key).read_bytes(), rules)
-        store.put_raw(key, raw, meta, visible)
+        if store.put_raw(key, raw, meta, visible) == hashlib.md5(raw).hexdigest() and confirmed is not None:
+            confirmed.append(key)
 
     parallel(send, changed, WORKERS)
     return changed

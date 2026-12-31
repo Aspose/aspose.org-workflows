@@ -1048,8 +1048,19 @@ jobs:
         working-directory: home
         run: |
           set -euo pipefail
-          hugo --config "./configs/reference.aspose.org.toml" --renderSegments "sitemap" -b "$BASE_URL" \
-               --minify --environment "$ENVIRONMENT" -d public-sitemap
+          # Built from the pages of these paths, and their lastmod from the commits: the last commit that touched them
+          # names the result. Kept on the runner; a folder is put in place only when it is complete.
+          key=$(git log -1 --format=%H -- configs layouts themes assets static data i18n content/reference.aspose.org)
+          kept="$HOME/reference-cache/site-sitemap/$ENVIRONMENT-v0.154.5-$key"
+          if [ -n "$key" ] && [ -d "$kept" ]; then
+            cp -r "$kept" public-sitemap
+            echo "Site sitemap entries reused from $key"
+          else
+            hugo --config "./configs/reference.aspose.org.toml" --renderSegments "sitemap" -b "$BASE_URL" \
+                 --minify --environment "$ENVIRONMENT" -d public-sitemap
+            mkdir -p "$(dirname "$kept")"
+            rm -rf "$kept.partial" && cp -r public-sitemap "$kept.partial" && mv "$kept.partial" "$kept"
+          fi
 
       - name: Checkout English reference content for the LLM files (separate tree)
         if: steps.choose.outputs.count != '0'
