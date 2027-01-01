@@ -31,9 +31,9 @@ on:
         options: [own, all, hugo]
         default: own
       ledger:
-        description: "bootstrap: create the ledger from the live files. verify: compare ledger and live. deep-verify: also check every recorded file exists. drill (staging): copy the global files aside and put them back"
+        description: "bootstrap: create the ledger from the live files. verify: compare ledger and live. deep-verify: also check every recorded file exists. drill (staging): copy the global files aside and put them back. leftover: report live addresses the ledger does not name"
         type: choice
-        options: [none, bootstrap, verify, deep-verify, drill]
+        options: [none, bootstrap, verify, deep-verify, drill, leftover]
         default: none
 
 # Two concurrent dispatches would interleave uploads into the shared bucket
