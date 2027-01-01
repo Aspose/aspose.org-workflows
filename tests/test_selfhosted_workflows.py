@@ -95,6 +95,16 @@ class SelfHostedWorkflows(unittest.TestCase):
         self.assertIn('path = "{/%s,/%s/%s,/%s/%s/**}"', own.split(ONE_SHARD)[0])
         self.assertIn('path = "{/%s,/%s,/%s/**}"\\n\' "${SHARD%/*}" "$SHARD" "$SHARD"', shard_script())
 
+    def test_the_shard_build_can_see_the_ai_agents_page(self):
+        """Every page's footer looks up site.GetPage "/ai-agents"; a shard build (the full run's matrix job, and
+        shard.sh for one-shard runs) must check it out and segment it in, or the lookup is nil and the
+        "For AI agents" link silently disappears from every platform page that job builds."""
+        own, script = read("selfhosted-reference.aspose.org.yml"), shard_script()
+        matrix_job = own.split(ONE_SHARD)[0]
+        for text in (matrix_job, script):
+            self.assertIn("content/reference.aspose.org/*/ai-agents.md", text)
+            self.assertIn('path = "/ai-agents"', text)
+
     def test_full_run_jobs_are_off_for_a_shard(self):
         own = full_run(read("selfhosted-reference.aspose.org.yml"))
         guard = ("&& !github.event.inputs.shard && !github.event.inputs.rollback_to && "

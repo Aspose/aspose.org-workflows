@@ -29,7 +29,8 @@ i18n
 content/reference.aspose.org/*/*/_index.md
 content/reference.aspose.org/*/*/*/_index.md
 content/reference.aspose.org/*/$family/_index*.md
-content/reference.aspose.org/*/$SHARD" bash "$checkout"
+content/reference.aspose.org/*/$SHARD
+content/reference.aspose.org/*/ai-agents.md" bash "$checkout"
 # English content for the LLM files, in a separate tree
 DEST=$dir/llms-src CONE=false GITHUB_OUTPUT= SPARSE="scripts/generator
 scripts/pipeline/core
@@ -52,6 +53,8 @@ cli prune
 job=$RUNNER_TEMP/job-$name.toml
 cp configs/reference.aspose.org.toml "$job"
 printf '\n[[segments.target.includes]]\n  path = "{/%s,/%s,/%s/**}"\n' "${SHARD%/*}" "$SHARD" "$SHARD" >> "$job"
+# Every page's footer looks up site.GetPage "/ai-agents"; without it in this segment the lookup is nil.
+printf '\n[[segments.target.includes]]\n  path = "/ai-agents"\n' >> "$job"
 hugo config --config "$job" --format json | jq -e '.segments.target.includes[0].path' >/dev/null \
   || { echo "::error::segments.target missing after synthesis"; exit 1; }
 
