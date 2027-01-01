@@ -827,6 +827,22 @@ def deep_verify(run: Run, site: dict, records: dict, composed: dict[str, str]) -
     say(f"Deep verify: all {len(addresses)} home links and sampled sitemap addresses answer 200.")
 
 
+def leftover(run: Run) -> None:
+    """Read only: live page addresses (lists the whole bucket) that no release, composed file or shard inventory
+    names -- for a one-off report kept beside the plan, not the repo. Nothing here is deleted."""
+    state = run.base()
+    site, records, commits = run.ledger.records(state)
+    composed = compose.compose(site, records, run.environment, commits)
+    rules = upload.matchers(CONFIG)
+    named = recorded(site, records) | set(composed)
+    for held in parallel(lambda shard: inventory.shard_keys(run.store, shard, rules), sorted(records)):
+        named |= set(held or {})
+    listing = run.store.listing()
+    run.timer.mark(f"listing {len(listing)} objects")
+    extra = sorted(k for k in listing if k.endswith("index.html") and k not in named)
+    say(f"{len(extra)} page addresses in storage have no ledger source:\n" + "\n".join(extra))
+
+
 def drill(run: Run) -> None:
     """Staging only: keep a copy of every global file, put each back, and see that nothing about it changed."""
     if run.environment != "staging":
@@ -886,7 +902,7 @@ def audit_step(run: Run) -> None:
 STEPS = {"choose": choose, "collect": collect, "resolve": resolve, "prune": prune, "shard-prepare": shard_prepare, "shard-upload": shard_upload,
          "shard-verify": shard_verify,
          "release": release, "plan": plan, "segments": segments, "publish": publish, "bootstrap": bootstrap,
-         "verify": verify, "drill": drill, "audit": audit_step, "invalidate": invalidate}
+         "verify": verify, "drill": drill, "audit": audit_step, "invalidate": invalidate, "leftover": leftover}
 
 
 def cancelled(signum, frame):
